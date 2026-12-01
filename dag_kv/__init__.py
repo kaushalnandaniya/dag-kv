@@ -1,6 +1,6 @@
 """DAG-KV: Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE & LSE-Bounded Sparse Bridge Repair."""
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 from .chunkers.ast_chunker import ASTCodeChunker, ASTDeltaCache, DeltaSyncStats
 from .chunkers.document_chunker import MarkdownChunker, SlidingDocumentChunker
@@ -26,6 +26,7 @@ from .integrations.vllm import (
     DAGKVvLLMBlockManagerPlugin,
     DAGKVvLLMKVConnector,
 )
+from .integrations.vllm_plugin import DAGKVvLLMConnector
 from .kernels.dispatch import (
     adjoint_paged_attention,
     adjoint_prefill_attention,
@@ -33,6 +34,7 @@ from .kernels.dispatch import (
     is_triton_available,
     sparse_bridge_attention,
 )
+from .kernels.mlx_backend import is_mlx_available
 from .models.auto_engine import AutoDAGKVEngine
 from .models.base_engine import DAGKVEngine
 from .models.cuda_graph_runner import CUDAGraphDecodeRunner
@@ -43,8 +45,17 @@ from .models.mistral_engine import MistralDAGKVEngine
 from .models.qwen2_dag_patch import Qwen2DAGKVEngine
 from .models.qwen3_engine import Qwen3DAGKVEngine
 from .models.sharded_engine import ShardedDAGKVEngine
+from .models.tensor_parallel_engine import TensorParallelDAGKVEngine
+from .observability.tracing import configure_otel_tracing, get_tracer, is_otel_available, trace_span
 from .persistence.disk_cache import DiskKVCache
 from .persistence.pinned_cpu_pool import PinnedCPUPool
+from .persistence.remote_store import (
+    DAGKVCacheNodeServer,
+    RedisKVStore,
+    RemoteKVStore,
+    S3KVStore,
+    SharedHTTPKVStore,
+)
 from .serving.async_server import AsyncServer
 from .serving.scheduler import ContinuousBatchingScheduler
 from .worker.dual_gpu_pipeline import DualGPUPipeline
@@ -88,11 +99,13 @@ __all__ = [
     "DAGKVvLLMBlockManagerPlugin",
     "DAGKVvLLMAttentionAdapter",
     "DAGKVvLLMKVConnector",
+    "DAGKVvLLMConnector",
     "adjoint_paged_attention",
     "adjoint_prefill_attention",
     "sparse_bridge_attention",
     "fused_kv_quant_write",
     "is_triton_available",
+    "is_mlx_available",
     "DAGKVEngine",
     "AutoDAGKVEngine",
     "CUDAGraphDecodeRunner",
@@ -104,8 +117,18 @@ __all__ = [
     "DeepSeekDAGKVEngine",
     "adjoint_mla_paged_attention",
     "ShardedDAGKVEngine",
+    "TensorParallelDAGKVEngine",
+    "is_otel_available",
+    "get_tracer",
+    "trace_span",
+    "configure_otel_tracing",
     "DiskKVCache",
     "PinnedCPUPool",
+    "RemoteKVStore",
+    "SharedHTTPKVStore",
+    "RedisKVStore",
+    "S3KVStore",
+    "DAGKVCacheNodeServer",
     "ContinuousBatchingScheduler",
     "AsyncServer",
     "DualGPUPipeline",

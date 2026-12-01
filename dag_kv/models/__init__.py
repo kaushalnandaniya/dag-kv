@@ -10,6 +10,7 @@ from .mistral_engine import MistralDAGKVEngine
 from .qwen2_dag_patch import Qwen2DAGKVEngine
 from .qwen3_engine import Qwen3DAGKVEngine
 from .sharded_engine import ShardedDAGKVEngine
+from .tensor_parallel_engine import TensorParallelDAGKVEngine
 
 __all__ = [
     "DAGKVEngine",
@@ -23,4 +24,5 @@ __all__ = [
     "DeepSeekDAGKVEngine",
     "adjoint_mla_paged_attention",
     "ShardedDAGKVEngine",
+    "TensorParallelDAGKVEngine",
 ]
