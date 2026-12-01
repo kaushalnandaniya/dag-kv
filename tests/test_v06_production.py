@@ -36,9 +36,9 @@ from dag_kv import (
     TensorParallelDAGKVEngine,
     is_mlx_available,
     is_otel_available,
+    is_triton_available,
     trace_span,
 )
-from dag_kv.kernels.triton_adjoint_prefill import _supports_native_fp8
 from dag_kv.models.deepseek_engine import adjoint_mla_paged_attention
 
 
@@ -497,11 +497,14 @@ def test_tensor_parallel_2gpu_parity_and_kv_sharding():
 # ---------------------------------------------------------------------------
 def test_mlx_and_fp8_detection_safety():
     assert isinstance(is_mlx_available(), bool)
-    assert _supports_native_fp8(torch.device("cpu")) is False
-    if torch.cuda.is_available():
-        major, minor = torch.cuda.get_device_capability(0)
-        expected = (major > 8) or (major == 8 and minor >= 9)
-        assert _supports_native_fp8(torch.device("cuda:0")) is expected
+    if is_triton_available():
+        from dag_kv.kernels.triton_adjoint_prefill import _supports_native_fp8
+
+        assert _supports_native_fp8(torch.device("cpu")) is False
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability(0)
+            expected = (major > 8) or (major == 8 and minor >= 9)
+            assert _supports_native_fp8(torch.device("cuda:0")) is expected
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton prefill smoke check")
