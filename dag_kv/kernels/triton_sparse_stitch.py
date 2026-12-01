@@ -1,26 +1,26 @@
-"""Fused Ragged Micro-Prefill Kernel for 8% Bridge Tokens (sm_75 Turing)."""
+"""Fused Ragged Micro-Prefill Kernel for Bridge Tokens (FP16/BF16, delta caching, softcap, SWA)."""
 
 import math
 from typing import Optional
 import torch
 import triton
 import triton.language as tl
-from .triton_adjoint_paged_attn import get_cos_sin_cache
+from .triton_adjoint_paged_attn import _supports_native_bf16, get_cos_sin_cache
 
 
 @triton.jit
 def _triton_sparse_bridge_micro_prefill_kernel(
-    Q_bridge_ptr,       # (batch_size, num_heads, num_bridge, head_dim) FP16
+    Q_bridge_ptr,       # (batch_size, num_heads, num_bridge, head_dim) FP16/BF16
     Bridge_pos_ptr,     # (batch_size, num_bridge) INT32
-    K_pool_ptr,         # (max_blocks, num_kv_heads, BLOCK_SIZE, head_dim) FP16
-    V_pool_ptr,         # (max_blocks, num_kv_heads, BLOCK_SIZE, head_dim) FP16
-    Out_bridge_ptr,     # (batch_size, num_heads, num_bridge, head_dim) FP16
+    K_pool_ptr,         # (max_blocks, num_kv_heads, BLOCK_SIZE, head_dim) FP16/BF16
+    V_pool_ptr,         # (max_blocks, num_kv_heads, BLOCK_SIZE, head_dim) FP16/BF16
+    Out_bridge_ptr,     # (batch_size, num_heads, num_bridge, head_dim) FP16/BF16
     Block_table_ptr,    # (batch_size, max_blocks) INT32
     Offset_table_ptr,   # (batch_size, max_blocks) INT32
     Block_start_ptr,    # (batch_size, max_blocks) INT32
     Valid_lens_ptr,     # (batch_size, max_blocks) INT32
-    Cos_cache_ptr,      # (max_delta_span, head_dim) FP16
-    Sin_cache_ptr,      # (max_delta_span, head_dim) FP16
+    Cos_cache_ptr,      # (max_delta_span, head_dim) FP16/BF16
+    Sin_cache_ptr,      # (max_delta_span, head_dim) FP16/BF16
     sm_scale: tl.constexpr,
     delta_bias: tl.constexpr,
     stride_qb, stride_qh, stride_qm, stride_qd,
@@ -39,6 +39,8 @@ def _triton_sparse_bridge_micro_prefill_kernel(
     num_kv_heads: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    SLIDING_WINDOW: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -64,23 +66,31 @@ def _triton_sparse_bridge_micro_prefill_kernel(
     acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
 
     causal_limit = global_pos + 1
+    win_start = causal_limit - SLIDING_WINDOW if SLIDING_WINDOW > 0 else 0
     offs_n = tl.arange(0, BLOCK_SIZE)
+
+    prev_delta = tl.full([], -2147483647, tl.int32)
+    q_adj = tl.zeros([HEAD_DIM], dtype=tl.float32)
 
     for b in range(num_total_blocks):
         blk_start = tl.load(Block_start_ptr + cur_batch * stride_bsb + b * stride_bsn)
         valid_len = tl.load(Valid_lens_ptr + cur_batch * stride_vlb + b * stride_vln)
-        if blk_start < causal_limit and valid_len > 0:
+        in_window = (blk_start + valid_len > win_start) if SLIDING_WINDOW > 0 else True
+        if (blk_start < causal_limit and valid_len > 0) and in_window:
             phys_block = tl.load(Block_table_ptr + cur_batch * stride_btb + b * stride_btn).to(tl.int64)
             delta = tl.load(Offset_table_ptr + cur_batch * stride_otb + b * stride_otn)
 
-            delta_row = delta + delta_bias
-            cos_val = tl.load(Cos_cache_ptr + delta_row * stride_cos_d + offs_d * stride_cos_dim).to(tl.float32)
-            sin_val = tl.load(Sin_cache_ptr + delta_row * stride_sin_d + offs_d * stride_sin_dim).to(tl.float32)
-
-            q_adj = q * cos_val - q_rot * sin_val
+            if delta != prev_delta:
+                delta_row = delta + delta_bias
+                cos_val = tl.load(Cos_cache_ptr + delta_row * stride_cos_d + offs_d * stride_cos_dim).to(tl.float32)
+                sin_val = tl.load(Sin_cache_ptr + delta_row * stride_sin_d + offs_d * stride_sin_dim).to(tl.float32)
+                q_adj = q * cos_val - q_rot * sin_val
+                prev_delta = delta
 
             token_indices = blk_start + offs_n
             valid_mask = (offs_n < valid_len) & (token_indices < causal_limit)
+            if SLIDING_WINDOW > 0:
+                valid_mask = valid_mask & (token_indices >= win_start)
             k_mask = valid_mask[:, None]
 
             k_ptrs = (
@@ -93,6 +103,12 @@ def _triton_sparse_bridge_micro_prefill_kernel(
             k = tl.load(k_ptrs, mask=k_mask, other=0.0).to(tl.float32)
 
             scores = tl.sum(k * q_adj[None, :], 1) * sm_scale
+            if SOFTCAP > 0.0:
+                x_cap = scores / SOFTCAP
+                x_abs = tl.where(x_cap >= 0.0, x_cap, -x_cap)
+                e_neg = tl.exp(-2.0 * x_abs)
+                t_abs = (1.0 - e_neg) / (1.0 + e_neg)
+                scores = SOFTCAP * tl.where(x_cap >= 0.0, t_abs, -t_abs)
             scores = tl.where(valid_mask, scores, -float("inf"))
 
             m_curr = tl.max(scores, 0)
@@ -118,7 +134,7 @@ def _triton_sparse_bridge_micro_prefill_kernel(
             l_prev = l_new
 
     l_safe = tl.where(l_prev > 0.0, l_prev, 1.0)
-    out = (acc / l_safe).to(tl.float16)
+    out = (acc / l_safe).to(Out_bridge_ptr.dtype.element_ty)
 
     out_offset = (
         cur_batch * stride_ob
@@ -141,10 +157,14 @@ def triton_sparse_bridge_attention(
     block_start_tables: Optional[torch.Tensor] = None,
     valid_lens_tables: Optional[torch.Tensor] = None,
     delta_bias: int = 32768,
+    attn_logit_softcapping: float = 0.0,
+    sliding_window: int = 0,
+    inv_freq: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    assert q_bridge.dtype == torch.float16, "sm_75 constraint: q_bridge must be float16"
-    assert k_pool.dtype == torch.float16, "sm_75 constraint: k_pool must be float16"
-    assert v_pool.dtype == torch.float16, "sm_75 constraint: v_pool must be float16"
+    assert q_bridge.dtype in (torch.float16, torch.bfloat16), f"Expected FP16/BF16 q_bridge, got {q_bridge.dtype}"
+    assert k_pool.dtype == q_bridge.dtype and v_pool.dtype == q_bridge.dtype
+    if q_bridge.dtype == torch.bfloat16 and not _supports_native_bf16(q_bridge.device):
+        raise RuntimeError(f"Native Triton BF16 requires sm_80+; device {q_bridge.device} does not support native BF16")
 
     batch_size, num_heads, num_bridge, head_dim = q_bridge.shape
     num_kv_heads = k_pool.shape[1]
@@ -154,20 +174,30 @@ def triton_sparse_bridge_attention(
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(head_dim)
 
+    block_tables = block_tables.to(torch.int32).contiguous()
+    offset_tables = offset_tables.to(torch.int32).contiguous()
+    bridge_positions = bridge_positions.to(torch.int32).contiguous()
+
     if block_start_tables is None:
         block_start_tables = (
             torch.arange(max_blocks, device=q_bridge.device, dtype=torch.int32) * block_size
         ).unsqueeze(0).expand(batch_size, -1).contiguous()
+    else:
+        block_start_tables = block_start_tables.to(torch.int32).contiguous()
+
     if valid_lens_tables is None:
         valid_lens_tables = torch.full(
             (batch_size, max_blocks), block_size, device=q_bridge.device, dtype=torch.int32
         )
+    else:
+        valid_lens_tables = valid_lens_tables.to(torch.int32).contiguous()
 
-    cos_cache, sin_cache, delta_bias = get_cos_sin_cache(
-        head_dim=head_dim, base=base, max_delta=delta_bias, device=q_bridge.device
+    cos_cache, sin_cache, delta_bias_val = get_cos_sin_cache(
+        head_dim=head_dim, base=base, max_delta=delta_bias,
+        device=q_bridge.device, dtype=q_bridge.dtype, inv_freq=inv_freq,
     )
 
-    out_bridge = torch.empty_like(q_bridge)
+    out_bridge = torch.zeros_like(q_bridge)
 
     grid = (batch_size, num_heads, num_bridge)
     with torch.cuda.device(q_bridge.device):
@@ -177,7 +207,7 @@ def triton_sparse_bridge_attention(
             block_tables, offset_tables, block_start_tables, valid_lens_tables,
             cos_cache, sin_cache,
             sm_scale=sm_scale,
-            delta_bias=delta_bias,
+            delta_bias=delta_bias_val,
             stride_qb=q_bridge.stride(0), stride_qh=q_bridge.stride(1), stride_qm=q_bridge.stride(2), stride_qd=q_bridge.stride(3),
             stride_bpb=bridge_positions.stride(0), stride_bpm=bridge_positions.stride(1),
             stride_kb=k_pool.stride(0), stride_kh=k_pool.stride(1), stride_kn=k_pool.stride(2), stride_kd=k_pool.stride(3),
@@ -194,6 +224,8 @@ def triton_sparse_bridge_attention(
             num_kv_heads=num_kv_heads,
             BLOCK_SIZE=block_size,
             HEAD_DIM=head_dim,
+            SOFTCAP=float(attn_logit_softcapping),
+            SLIDING_WINDOW=int(sliding_window),
             num_warps=4,
             num_stages=2,
         )
@@ -253,7 +285,7 @@ def torch_sparse_bridge_reference(
                 scores_cat = torch.cat(all_scores, dim=0)
                 v_cat = torch.cat(all_v, dim=0)
 
-                probs = torch.softmax(scores_cat.to(torch.float32), dim=-1).to(torch.float16)
+                probs = torch.softmax(scores_cat.to(torch.float32), dim=-1).to(q_bridge.dtype)
                 out_vec = (probs.unsqueeze(-1) * v_cat).sum(dim=0)
                 out[b, h, m] = out_vec
 

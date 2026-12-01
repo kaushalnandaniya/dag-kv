@@ -1,18 +1,55 @@
-"""Pure PyTorch Fallback Kernels for Adjoint PagedAttention & Sparse Bridge Repair.
+"""Pure PyTorch Fallback Kernels for Adjoint PagedAttention, Sparse Bridge Repair & Adjoint Prefill.
 
 Hardware-agnostic vectorized implementation designed for:
 1. Apple Silicon (MPS)
 2. CPU-only and ARM environments
 3. AMD ROCm without Triton JIT or non-Triton PyTorch builds
-4. CI/CD test runners without GPUs
+4. CPU-Offloaded KV Pooling (when q is on GPU and k_pool/v_pool reside in Pinned Host RAM)
+5. CI/CD test runners without GPUs
 """
 
 import math
-from typing import Optional, Tuple
+from typing import Optional
 import torch
-import torch.nn.functional as F
 
-from dag_kv.core.rope_adjoint import apply_adjoint_rope
+from dag_kv.core.rope_adjoint import apply_adjoint_rope, apply_rope_half
+
+
+def _apply_adjoint_with_inv_freq(
+    q_vec: torch.Tensor,
+    delta: int,
+    head_dim: int,
+    base: float,
+    inv_freq: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if delta == 0:
+        return q_vec
+    if inv_freq is not None:
+        pos = torch.tensor([float(delta)], dtype=torch.float32, device=q_vec.device)
+        angles = pos.unsqueeze(-1) * inv_freq.to(device=q_vec.device, dtype=torch.float32).unsqueeze(0)
+        angles = torch.cat([angles, angles], dim=-1)
+        cos = torch.cos(angles)
+        sin = torch.sin(angles)
+        while cos.dim() < q_vec.dim():
+            cos = cos.unsqueeze(0)
+            sin = sin.unsqueeze(0)
+        from dag_kv.core.rope_adjoint import rotate_half
+        return (q_vec * cos) - (rotate_half(q_vec) * sin)
+    return apply_adjoint_rope(q_vec, delta=delta, dim=head_dim, base=base)
+
+
+def _dequant_block(blk: torch.Tensor, scales: Optional[torch.Tensor], device: torch.device) -> torch.Tensor:
+    blk_dev = blk.to(device, non_blocking=True) if blk.device != device else blk
+    if scales is None:
+        return blk_dev.to(torch.float32)
+    sc_dev = scales.to(device, non_blocking=True) if scales.device != device else scales
+    if blk_dev.dtype == torch.uint8:
+        from dag_kv.core.quantizer import KVQuantizer
+        return KVQuantizer.dequantize_int4(blk_dev, sc_dev, out_dtype=torch.float32)
+    sc_f = sc_dev.to(torch.float32)
+    if sc_f.dim() == blk_dev.dim() - 1:
+        sc_f = sc_f.unsqueeze(-1)
+    return blk_dev.to(torch.float32) * sc_f
 
 
 def pytorch_adjoint_paged_attention(
@@ -28,27 +65,12 @@ def pytorch_adjoint_paged_attention(
     valid_lens_tables: Optional[torch.Tensor] = None,
     k_scales: Optional[torch.Tensor] = None,
     v_scales: Optional[torch.Tensor] = None,
-    delta_bias: int = 16384,
+    delta_bias: int = 32768,
+    attn_logit_softcapping: float = 0.0,
+    sliding_window: int = 0,
+    inv_freq: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Vectorized PyTorch implementation of Adjoint PagedAttention decode.
-
-    Args:
-        q: (batch_size, num_heads, 1, head_dim)
-        k_pool: (max_blocks, num_kv_heads, block_size, head_dim)
-        v_pool: (max_blocks, num_kv_heads, block_size, head_dim)
-        block_tables: (batch_size, max_blocks_per_seq) INT32
-        offset_tables: (batch_size, max_blocks_per_seq) INT32 (RoPE deltas)
-        seq_lens: (batch_size,) INT32
-        sm_scale: Softmax scale (defaults to 1 / sqrt(head_dim))
-        base: RoPE base frequency
-        block_start_tables: (batch_size, max_blocks_per_seq) INT32
-        valid_lens_tables: (batch_size, max_blocks_per_seq) INT32
-        k_scales: Optional (max_blocks, num_kv_heads, 1) FP32 for INT8 dequantization
-        v_scales: Optional (max_blocks, num_kv_heads, 1) FP32 for INT8 dequantization
-
-    Returns:
-        out: (batch_size, num_heads, 1, head_dim) in same dtype as q
-    """
+    """Vectorized PyTorch implementation of Adjoint PagedAttention decode."""
     batch_size, num_heads, q_len, head_dim = q.shape
     max_blocks, num_kv_heads, block_size, _ = k_pool.shape
     device = q.device
@@ -60,7 +82,6 @@ def pytorch_adjoint_paged_attention(
     num_total_blocks = block_tables.shape[1]
     gqa_ratio = num_heads // num_kv_heads
 
-    # Derive default block starts / valid lens if not provided
     if block_start_tables is None:
         block_start_tables = (
             torch.arange(num_total_blocks, device=device, dtype=torch.int32).unsqueeze(0).expand(batch_size, -1)
@@ -73,19 +94,19 @@ def pytorch_adjoint_paged_attention(
 
     out = torch.zeros((batch_size, num_heads, q_len, head_dim), dtype=out_dtype, device=device)
 
-    # Online softmax accumulation per (batch, head)
-    # acc: (batch_size, num_heads, head_dim)
-    # m_prev: (batch_size, num_heads) = -inf
-    # l_prev: (batch_size, num_heads) = 0.0
     for b_idx in range(batch_size):
         seq_len = int(seq_lens[b_idx].item())
         if seq_len <= 0:
             continue
 
+        win_start = (seq_len - sliding_window) if sliding_window > 0 else 0
         q_b = q[b_idx, :, 0, :].to(torch.float32)  # (num_heads, head_dim)
         m_prev = torch.full((num_heads,), float("-inf"), device=device, dtype=torch.float32)
         l_prev = torch.zeros((num_heads,), device=device, dtype=torch.float32)
         acc = torch.zeros((num_heads, head_dim), device=device, dtype=torch.float32)
+
+        prev_delta = None
+        q_adj = q_b
 
         for blk_idx in range(num_total_blocks):
             blk_start = int(block_start_tables[b_idx, blk_idx].item())
@@ -93,74 +114,53 @@ def pytorch_adjoint_paged_attention(
 
             if blk_start >= seq_len or valid_len <= 0:
                 continue
+            if sliding_window > 0 and blk_start + valid_len <= win_start:
+                continue
 
             phys_block = int(block_tables[b_idx, blk_idx].item())
             delta = int(offset_tables[b_idx, blk_idx].item())
 
-            # Adjoint counter-rotation R(-Delta) on Q
-            # q_b: (num_heads, head_dim) -> q_adj: (num_heads, head_dim)
-            q_adj = apply_adjoint_rope(q_b, delta=delta, dim=head_dim, base=base)
+            if delta != prev_delta:
+                q_adj = _apply_adjoint_with_inv_freq(q_b, delta=delta, head_dim=head_dim, base=base, inv_freq=inv_freq)
+                prev_delta = delta
 
-            # Fetch keys and values: (num_kv_heads, block_size, head_dim)
-            k_blk = k_pool[phys_block, :, :, :]
-            v_blk = v_pool[phys_block, :, :, :]
+            k_blk = _dequant_block(k_pool[phys_block], k_scales[phys_block] if k_scales is not None else None, device)
+            v_blk = _dequant_block(v_pool[phys_block], v_scales[phys_block] if v_scales is not None else None, device)
 
-            if k_scales is not None:
-                if k_pool.dtype == torch.uint8:
-                    from dag_kv.core.quantizer import KVQuantizer
-                    k_blk = KVQuantizer.dequantize_int4(k_blk, k_scales[phys_block], out_dtype=torch.float32)
-                else:
-                    k_blk = k_blk.to(torch.float32) * k_scales[phys_block]
-            else:
-                k_blk = k_blk.to(torch.float32)
-
-            if v_scales is not None:
-                if v_pool.dtype == torch.uint8:
-                    from dag_kv.core.quantizer import KVQuantizer
-                    v_blk = KVQuantizer.dequantize_int4(v_blk, v_scales[phys_block], out_dtype=torch.float32)
-                else:
-                    v_blk = v_blk.to(torch.float32) * v_scales[phys_block]
-            else:
-                v_blk = v_blk.to(torch.float32)
-
-            # GQA expansion: repeat kv heads to match query heads
             if gqa_ratio > 1:
-                k_blk = k_blk.repeat_interleave(gqa_ratio, dim=0)  # (num_heads, block_size, head_dim)
+                k_blk = k_blk.repeat_interleave(gqa_ratio, dim=0)
                 v_blk = v_blk.repeat_interleave(gqa_ratio, dim=0)
 
-            # Valid token mask within this block
-            # tokens at positions: blk_start + 0 .. blk_start + block_size - 1
             offs = torch.arange(block_size, device=device)
-            mask = (offs < valid_len) & ((blk_start + offs) < seq_len)  # (block_size,)
+            tok_pos = blk_start + offs
+            mask = (offs < valid_len) & (tok_pos < seq_len)
+            if sliding_window > 0:
+                mask = mask & (tok_pos >= win_start)
 
             if not mask.any():
                 continue
 
-            # Dot products: (num_heads, block_size)
-            # q_adj is (num_heads, 1, head_dim), k_blk is (num_heads, block_size, head_dim)
-            scores = torch.sum(q_adj.unsqueeze(1) * k_blk, dim=-1) * sm_scale  # (num_heads, block_size)
+            scores = torch.sum(q_adj.unsqueeze(1) * k_blk, dim=-1) * sm_scale
+            if attn_logit_softcapping > 0.0:
+                scores = attn_logit_softcapping * torch.tanh(scores / attn_logit_softcapping)
             scores[:, ~mask] = float("-inf")
 
-            # Online Softmax update (Milakov & Gimelshein / FlashAttention)
-            m_curr = torch.max(scores, dim=-1).values  # (num_heads,)
+            m_curr = torch.max(scores, dim=-1).values
             m_new = torch.maximum(m_prev, m_curr)
 
-            # Avoid exp(-inf - -inf) = nan: if all masked, p is 0
-            p = torch.exp(scores - m_new.unsqueeze(-1))  # (num_heads, block_size)
+            p = torch.exp(scores - m_new.unsqueeze(-1))
             p[:, ~mask] = 0.0
 
             alpha = torch.exp(m_prev - m_new)
             alpha = torch.where(torch.isnan(alpha), torch.zeros_like(alpha), alpha)
             l_new = alpha * l_prev + torch.sum(p, dim=-1)
 
-            # acc = alpha * acc + sum(p * v)
-            p_v = torch.bmm(p.unsqueeze(1), v_blk).squeeze(1)  # (num_heads, head_dim)
+            p_v = torch.bmm(p.unsqueeze(1), v_blk).squeeze(1)
             acc = alpha.unsqueeze(-1) * acc + p_v
 
             m_prev = m_new
             l_prev = l_new
 
-        # Normalize
         l_prev_safe = torch.clamp(l_prev.unsqueeze(-1), min=1e-8)
         out_b = acc / l_prev_safe
         out[b_idx, :, 0, :] = out_b.to(out_dtype)
@@ -181,31 +181,19 @@ def pytorch_sparse_bridge_attention(
     valid_lens_tables: Optional[torch.Tensor] = None,
     k_scales: Optional[torch.Tensor] = None,
     v_scales: Optional[torch.Tensor] = None,
-    delta_bias: int = 16384,
+    delta_bias: int = 32768,
+    attn_logit_softcapping: float = 0.0,
+    sliding_window: int = 0,
+    inv_freq: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Vectorized PyTorch implementation of Fused Ragged Micro-Prefill for Bridge Tokens.
-
-    Args:
-        q_bridge: (batch_size, num_heads, num_bridge, head_dim)
-        bridge_positions: (batch_size, num_bridge) INT32
-        k_pool: (max_blocks, num_kv_heads, block_size, head_dim)
-        v_pool: (max_blocks, num_kv_heads, block_size, head_dim)
-        block_tables: (batch_size, max_blocks) INT32
-        offset_tables: (batch_size, max_blocks) INT32
-        sm_scale: Softmax scale
-        base: RoPE base frequency
-        block_start_tables: (batch_size, max_blocks) INT32
-        valid_lens_tables: (batch_size, max_blocks) INT32
-        k_scales: Optional INT8 dequantization scale
-        v_scales: Optional INT8 dequantization scale
-
-    Returns:
-        out: (batch_size, num_heads, num_bridge, head_dim) in same dtype as q_bridge
-    """
+    """Vectorized PyTorch implementation of Fused Ragged Micro-Prefill / Adjoint Prefill."""
     batch_size, num_heads, num_bridge, head_dim = q_bridge.shape
     max_blocks, num_kv_heads, block_size, _ = k_pool.shape
     device = q_bridge.device
     out_dtype = q_bridge.dtype
+
+    if num_bridge == 0:
+        return torch.empty_like(q_bridge)
 
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(head_dim)
@@ -226,83 +214,83 @@ def pytorch_sparse_bridge_attention(
     out = torch.zeros((batch_size, num_heads, num_bridge, head_dim), dtype=out_dtype, device=device)
 
     for b_idx in range(batch_size):
-        for br_idx in range(num_bridge):
-            global_pos = int(bridge_positions[b_idx, br_idx].item())
-            if global_pos < 0:
+        q_pos_b = bridge_positions[b_idx].to(device=device, dtype=torch.int32)  # (num_bridge,)
+        valid_q = q_pos_b >= 0
+        if not valid_q.any():
+            continue
+
+        max_causal = int(q_pos_b[valid_q].max().item()) + 1
+        min_win = (int(q_pos_b[valid_q].min().item()) + 1 - sliding_window) if sliding_window > 0 else 0
+
+        q_b = q_bridge[b_idx].to(torch.float32)  # (num_heads, num_bridge, head_dim)
+        m_prev = torch.full((num_heads, num_bridge), float("-inf"), device=device, dtype=torch.float32)
+        l_prev = torch.zeros((num_heads, num_bridge), device=device, dtype=torch.float32)
+        acc = torch.zeros((num_heads, num_bridge, head_dim), device=device, dtype=torch.float32)
+
+        prev_delta = None
+        q_adj = q_b
+        offs = torch.arange(block_size, device=device, dtype=torch.int32)
+
+        for blk_idx in range(num_total_blocks):
+            blk_start = int(block_start_tables[b_idx, blk_idx].item())
+            valid_len = int(valid_lens_tables[b_idx, blk_idx].item())
+
+            if blk_start >= max_causal or valid_len <= 0:
+                continue
+            if sliding_window > 0 and blk_start + valid_len <= min_win:
                 continue
 
-            causal_limit = global_pos + 1
-            q_br = q_bridge[b_idx, :, br_idx, :].to(torch.float32)  # (num_heads, head_dim)
+            phys_block = int(block_tables[b_idx, blk_idx].item())
+            delta = int(offset_tables[b_idx, blk_idx].item())
 
-            m_prev = torch.full((num_heads,), float("-inf"), device=device, dtype=torch.float32)
-            l_prev = torch.zeros((num_heads,), device=device, dtype=torch.float32)
-            acc = torch.zeros((num_heads, head_dim), device=device, dtype=torch.float32)
+            if delta != prev_delta:
+                q_adj = _apply_adjoint_with_inv_freq(q_b, delta=delta, head_dim=head_dim, base=base, inv_freq=inv_freq)
+                prev_delta = delta
 
-            for blk_idx in range(num_total_blocks):
-                blk_start = int(block_start_tables[b_idx, blk_idx].item())
-                valid_len = int(valid_lens_tables[b_idx, blk_idx].item())
+            k_blk = _dequant_block(k_pool[phys_block], k_scales[phys_block] if k_scales is not None else None, device)
+            v_blk = _dequant_block(v_pool[phys_block], v_scales[phys_block] if v_scales is not None else None, device)
 
-                if blk_start >= causal_limit or valid_len <= 0:
-                    continue
+            if gqa_ratio > 1:
+                k_blk = k_blk.repeat_interleave(gqa_ratio, dim=0)
+                v_blk = v_blk.repeat_interleave(gqa_ratio, dim=0)
 
-                phys_block = int(block_tables[b_idx, blk_idx].item())
-                delta = int(offset_tables[b_idx, blk_idx].item())
+            tok_pos = blk_start + offs  # (block_size,)
+            n_mask = offs < valid_len  # (block_size,)
+            # (num_bridge, block_size)
+            causal_mask = valid_q.unsqueeze(1) & n_mask.unsqueeze(0) & (tok_pos.unsqueeze(0) <= q_pos_b.unsqueeze(1))
+            if sliding_window > 0:
+                causal_mask = causal_mask & (tok_pos.unsqueeze(0) >= (q_pos_b.unsqueeze(1) + 1 - sliding_window))
 
-                # Adjoint counter-rotation R(-Delta)
-                q_adj = apply_adjoint_rope(q_br, delta=delta, dim=head_dim, base=base)
+            if not causal_mask.any():
+                continue
 
-                k_blk = k_pool[phys_block, :, :, :]
-                v_blk = v_pool[phys_block, :, :, :]
+            # (H, num_bridge, D) @ (H, D, block_size) -> (H, num_bridge, block_size)
+            scores = torch.matmul(q_adj, k_blk.transpose(-1, -2)) * sm_scale
+            if attn_logit_softcapping > 0.0:
+                scores = attn_logit_softcapping * torch.tanh(scores / attn_logit_softcapping)
+            scores = scores.masked_fill(~causal_mask.unsqueeze(0), float("-inf"))
 
-                if k_scales is not None:
-                    if k_pool.dtype == torch.uint8:
-                        from dag_kv.core.quantizer import KVQuantizer
-                        k_blk = KVQuantizer.dequantize_int4(k_blk, k_scales[phys_block], out_dtype=torch.float32)
-                    else:
-                        k_blk = k_blk.to(torch.float32) * k_scales[phys_block]
-                else:
-                    k_blk = k_blk.to(torch.float32)
+            m_curr = torch.max(scores, dim=-1).values  # (H, num_bridge)
+            m_new = torch.maximum(m_prev, m_curr)
 
-                if v_scales is not None:
-                    if v_pool.dtype == torch.uint8:
-                        from dag_kv.core.quantizer import KVQuantizer
-                        v_blk = KVQuantizer.dequantize_int4(v_blk, v_scales[phys_block], out_dtype=torch.float32)
-                    else:
-                        v_blk = v_blk.to(torch.float32) * v_scales[phys_block]
-                else:
-                    v_blk = v_blk.to(torch.float32)
+            p = torch.exp(scores - m_new.unsqueeze(-1))
+            p = p.masked_fill(~causal_mask.unsqueeze(0), 0.0)
 
-                if gqa_ratio > 1:
-                    k_blk = k_blk.repeat_interleave(gqa_ratio, dim=0)
-                    v_blk = v_blk.repeat_interleave(gqa_ratio, dim=0)
+            alpha = torch.exp(m_prev - m_new)
+            alpha = torch.where(torch.isnan(alpha) | torch.isinf(m_new), torch.zeros_like(alpha), alpha)
+            l_new = alpha * l_prev + torch.sum(p, dim=-1)
 
-                offs = torch.arange(block_size, device=device)
-                mask = (offs < valid_len) & ((blk_start + offs) < causal_limit)
+            p_v = torch.matmul(p, v_blk)  # (H, num_bridge, D)
+            acc = alpha.unsqueeze(-1) * acc + p_v
 
-                if not mask.any():
-                    continue
+            m_prev = m_new
+            l_prev = l_new
 
-                scores = torch.sum(q_adj.unsqueeze(1) * k_blk, dim=-1) * sm_scale
-                scores[:, ~mask] = float("-inf")
-
-                m_curr = torch.max(scores, dim=-1).values
-                m_new = torch.maximum(m_prev, m_curr)
-
-                p = torch.exp(scores - m_new.unsqueeze(-1))
-                p[:, ~mask] = 0.0
-
-                alpha = torch.exp(m_prev - m_new)
-                alpha = torch.where(torch.isnan(alpha), torch.zeros_like(alpha), alpha)
-                l_new = alpha * l_prev + torch.sum(p, dim=-1)
-
-                p_v = torch.bmm(p.unsqueeze(1), v_blk).squeeze(1)
-                acc = alpha.unsqueeze(-1) * acc + p_v
-
-                m_prev = m_new
-                l_prev = l_new
-
-            l_prev_safe = torch.clamp(l_prev.unsqueeze(-1), min=1e-8)
-            out_br = acc / l_prev_safe
-            out[b_idx, :, br_idx, :] = out_br.to(out_dtype)
+        l_safe = torch.clamp(l_prev.unsqueeze(-1), min=1e-8)
+        out_b = torch.where(valid_q.view(1, num_bridge, 1), acc / l_safe, torch.zeros_like(acc))
+        out[b_idx] = out_b.to(out_dtype)
 
     return out
+
+
+pytorch_adjoint_prefill_attention = pytorch_sparse_bridge_attention
