@@ -1,18 +1,34 @@
-# Deployment & Telemetry
+# Deployment, Cluster KV Fabric & Telemetry
 
-## CLI Production Server
+## 1. Multi-Node Shared Cluster KV Cache Node
+
+Start a lightweight, zero-dependency shared canonical KV cache daemon on a shared NVMe host (with Bearer token auth and LRU disk quotas):
 
 ```bash
+dag-kv cache-node \
+  --host 0.0.0.0 --port 9100 \
+  --cache-dir /var/lib/dagkv-cluster \
+  --max-disk-gb 128 \
+  --api-key "$DAGKV_CLUSTER_KEY"
+```
+
+Point any number of GPU serving replicas at the shared cache node (or at Redis / S3):
+
+```bash
+# Worker Node A & Worker Node B share 100% of canonical chunks over Tier-4 fabric
 dag-kv serve \
   --host 0.0.0.0 --port 8000 \
   --model Qwen/Qwen2.5-7B-Instruct --sharded \
   --quantization k8v4 \
-  --bridge-strategy submodular --bridge-top-k 0.04 \
+  --bridge-strategy lse_hybrid --bridge-top-k 0.04 \
   --cuda-graphs \
-  --disk-cache /var/cache/dag_kv --max-disk-gb 32
+  --disk-cache /var/cache/dag_kv --max-disk-gb 32 \
+  --remote-cache-url http://cache-node:9100
 ```
 
-### HTTP Endpoints
+Alternatively, attach **Redis / Valkey** (`--redis-url redis://redis:6379/0`) or **AWS S3 / MinIO** (`--s3-bucket my-dagkv-bucket`) via `pip install "dag-kv[cluster]"`.
+
+### HTTP Endpoints (`dag-kv serve`)
 
 | Endpoint | Method | Purpose |
 |---|---|---|
@@ -23,7 +39,18 @@ dag-kv serve \
 | `/metrics` | `GET` | Prometheus text exposition telemetry |
 | `/health` | `GET` | Readiness probe |
 
-## One-Command Docker Compose + Prometheus + Grafana
+## 2. OpenTelemetry Distributed Tracing
+
+```python
+from dag_kv import configure_otel_tracing, trace_span
+
+configure_otel_tracing(service_name="dag-kv-worker-a")
+# Automatically traces Tier-4 remote fetches (`dagkv.tier4_remote_fetch`) and custom request spans
+```
+
+Install optional tracing dependencies with `pip install "dag-kv[observability]"`.
+
+## 3. One-Command Docker Compose + Prometheus + Grafana
 
 ```bash
 cd deploy

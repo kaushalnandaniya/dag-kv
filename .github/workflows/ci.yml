@@ -69,4 +69,5 @@ jobs:
             tests/test_disk_persistence.py \
             tests/test_continuous_batching.py \
             tests/test_v04_upgrades.py \
-            tests/test_v05_ecosystem.py
+            tests/test_v05_ecosystem.py \
+            tests/test_v06_production.py
