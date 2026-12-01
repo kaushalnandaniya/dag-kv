@@ -10,8 +10,8 @@ KV vectors and per-token local Log-Sum-Exp scalars.
 """
 
 import hashlib
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple, Union
+import weakref
+from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
 
 
@@ -20,30 +20,204 @@ import torch
 DEFAULT_QWEN_SINK_IDS = [151644, 8948, 198, 198]
 
 
-@dataclass
 class CanonicalChunk:
-    """Stored representation of an isolated canonical document chunk."""
-    chunk_id: str                      # SHA256 content hash of token_ids
-    token_ids: torch.Tensor             # (L_c,) int64
-    k_cache: torch.Tensor              # (num_layers, num_kv_heads, L_c, head_dim) FP16
-    v_cache: torch.Tensor              # (num_layers, num_kv_heads, L_c, head_dim) FP16
-    lse_local: torch.Tensor            # (num_layers, num_heads, L_c) FP32
-    canonical_positions: torch.Tensor  # (L_c,) int64: [num_sink, ..., num_sink + L_c - 1]
-    length: int
-    metadata: Dict = field(default_factory=dict)
+    """Stored representation of an isolated canonical document chunk.
+
+    Supports both eager full-KV storage (for direct transfer/serialization) and
+    zero-duplication BlockManager-backed mode (where full GPU k_cache/v_cache
+    are released once registered into the paged pool, while compact Layer-1
+    probe tensors remain available for O(1) bridge selection and k_cache/v_cache
+    can be lazily reconstructed on demand).
+    """
+
+    def __init__(
+        self,
+        chunk_id: str,
+        token_ids: torch.Tensor,
+        k_cache: Optional[torch.Tensor],
+        v_cache: Optional[torch.Tensor],
+        lse_local: Optional[torch.Tensor],
+        canonical_positions: torch.Tensor,
+        length: int,
+        metadata: Optional[Dict] = None,
+        q_probe: Optional[torch.Tensor] = None,
+        k_probe: Optional[torch.Tensor] = None,
+        lse_layer1: Optional[torch.Tensor] = None,
+        _block_manager: Optional[Any] = None,
+        _device: Optional[torch.device] = None,
+        _dtype: Optional[torch.dtype] = None,
+    ):
+        self.chunk_id = chunk_id
+        self.token_ids = token_ids
+        self._k_cache = k_cache
+        self._v_cache = v_cache
+        self._lse_local = lse_local
+        self.canonical_positions = canonical_positions
+        self.length = length
+        self.metadata = metadata if metadata is not None else {}
+        self.q_probe = q_probe
+        self.k_probe = k_probe
+        self.lse_layer1 = lse_layer1
+        self._block_manager_ref = weakref.ref(_block_manager) if _block_manager is not None else None
+        self._device = _device or (k_cache.device if k_cache is not None else token_ids.device)
+        self._dtype = _dtype or (k_cache.dtype if k_cache is not None else torch.float16)
+
+    @property
+    def _block_manager(self) -> Optional[Any]:
+        return self._block_manager_ref() if self._block_manager_ref is not None else None
+
+    @_block_manager.setter
+    def _block_manager(self, value: Optional[Any]):
+        self._block_manager_ref = weakref.ref(value) if value is not None else None
+
+    @property
+    def has_materialized_kv(self) -> bool:
+        return self._k_cache is not None and self._v_cache is not None
+
+    @property
+    def k_cache(self) -> Optional[torch.Tensor]:
+        if self._k_cache is not None:
+            return self._k_cache
+        if self._block_manager is not None:
+            recon = self._block_manager.reconstruct_chunk_kv(
+                self.chunk_id, device=self._device, dtype=self._dtype
+            )
+            if recon is not None:
+                return recon[0]
+        return None
+
+    @k_cache.setter
+    def k_cache(self, value: Optional[torch.Tensor]):
+        self._k_cache = value
+        if value is not None:
+            self._device = value.device
+            self._dtype = value.dtype
+
+    @property
+    def v_cache(self) -> Optional[torch.Tensor]:
+        if self._v_cache is not None:
+            return self._v_cache
+        if self._block_manager is not None:
+            recon = self._block_manager.reconstruct_chunk_kv(
+                self.chunk_id, device=self._device, dtype=self._dtype
+            )
+            if recon is not None:
+                return recon[1]
+        return None
+
+    @v_cache.setter
+    def v_cache(self, value: Optional[torch.Tensor]):
+        self._v_cache = value
+
+    @property
+    def lse_local(self) -> Optional[torch.Tensor]:
+        if self._lse_local is not None:
+            return self._lse_local
+        if self.lse_layer1 is not None:
+            return self.lse_layer1
+        return None
+
+    @lse_local.setter
+    def lse_local(self, value: Optional[torch.Tensor]):
+        self._lse_local = value
+
+    def get_layer1_lse(self, device: Optional[torch.device] = None) -> torch.Tensor:
+        """Returns Layer-1 local LSE tensor of shape (num_heads, L_c)."""
+        if self.lse_layer1 is not None:
+            t = self.lse_layer1
+        elif self._lse_local is not None:
+            t = self._lse_local[1] if self._lse_local.dim() == 3 and self._lse_local.shape[0] > 1 else (
+                self._lse_local[0] if self._lse_local.dim() == 3 else self._lse_local
+            )
+        else:
+            raise ValueError(f"Chunk {self.chunk_id} has no Layer-1 LSE available")
+        return t.to(device) if device is not None else t
+
+    def get_layer1_k(self, device: Optional[torch.device] = None) -> torch.Tensor:
+        """Returns Layer-1 canonical Key slice of shape (num_kv_heads, L_c, head_dim)."""
+        if self.k_probe is not None:
+            t = self.k_probe
+        elif self._k_cache is not None:
+            t = self._k_cache[1] if self._k_cache.shape[0] > 1 else self._k_cache[0]
+        elif self._block_manager is not None:
+            t = self._block_manager.reconstruct_chunk_layer_k(
+                self.chunk_id, layer_idx=min(1, self._block_manager.num_layers - 1),
+                device=device or self._device, dtype=self._dtype,
+            )
+            if t is not None:
+                return t
+            raise KeyError(f"Chunk {self.chunk_id} not found in backing BlockManager")
+        else:
+            raise ValueError(f"Chunk {self.chunk_id} has no Layer-1 K available")
+        return t.to(device) if device is not None else t
+
+    def get_layer1_q(self, device: Optional[torch.device] = None) -> Optional[torch.Tensor]:
+        """Returns true Layer-1 canonical Query slice (num_heads, L_c, head_dim) if captured."""
+        if self.q_probe is None:
+            return None
+        return self.q_probe.to(device) if device is not None else self.q_probe
+
+    def release_full_kv(self, block_manager: Any, keep_probe_on_cpu: bool = False) -> None:
+        """Releases duplicate full-layer KV tensors once registered in BlockManager.
+
+        Preserves compact Layer-1 probe slices (q_probe, k_probe, lse_layer1) so
+        subsequent bridge repair runs in O(1) without holding a duplicate FP16
+        copy of all layers in GPU VRAM.
+        """
+        if self._k_cache is not None and self.k_probe is None and self._k_cache.shape[0] > 0:
+            l1 = min(1, self._k_cache.shape[0] - 1)
+            self.k_probe = self._k_cache[l1].detach().clone()
+        if self._lse_local is not None and self.lse_layer1 is None:
+            if self._lse_local.dim() == 3:
+                l1 = min(1, self._lse_local.shape[0] - 1)
+                self.lse_layer1 = self._lse_local[l1].detach().clone()
+            else:
+                self.lse_layer1 = self._lse_local.detach().clone()
+
+        if keep_probe_on_cpu:
+            if self.q_probe is not None:
+                self.q_probe = self.q_probe.detach().cpu()
+            if self.k_probe is not None:
+                self.k_probe = self.k_probe.detach().cpu()
+            if self.lse_layer1 is not None:
+                self.lse_layer1 = self.lse_layer1.detach().cpu()
+
+        self._block_manager = block_manager
+        self._device = block_manager.device
+        self._dtype = block_manager.dtype
+        self._k_cache = None
+        self._v_cache = None
+        self._lse_local = None
 
     def to(self, device: Union[str, torch.device], non_blocking: bool = True) -> "CanonicalChunk":
         """Move chunk tensors to target device asynchronously."""
+        target = torch.device(device)
+        k_t = self._k_cache.to(target, non_blocking=non_blocking) if self._k_cache is not None else None
+        v_t = self._v_cache.to(target, non_blocking=non_blocking) if self._v_cache is not None else None
+        lse_t = self._lse_local.to(target, non_blocking=non_blocking) if self._lse_local is not None else None
+        qp_t = self.q_probe.to(target, non_blocking=non_blocking) if self.q_probe is not None else None
+        kp_t = self.k_probe.to(target, non_blocking=non_blocking) if self.k_probe is not None else None
+        l1_t = self.lse_layer1.to(target, non_blocking=non_blocking) if self.lse_layer1 is not None else None
         return CanonicalChunk(
             chunk_id=self.chunk_id,
-            token_ids=self.token_ids.to(device, non_blocking=non_blocking),
-            k_cache=self.k_cache.to(device, non_blocking=non_blocking),
-            v_cache=self.v_cache.to(device, non_blocking=non_blocking),
-            lse_local=self.lse_local.to(device, non_blocking=non_blocking),
-            canonical_positions=self.canonical_positions.to(device, non_blocking=non_blocking),
+            token_ids=self.token_ids.to(target, non_blocking=non_blocking),
+            k_cache=k_t,
+            v_cache=v_t,
+            lse_local=lse_t,
+            canonical_positions=self.canonical_positions.to(target, non_blocking=non_blocking),
             length=self.length,
             metadata=self.metadata,
+            q_probe=qp_t,
+            k_probe=kp_t,
+            lse_layer1=l1_t,
+            _block_manager=self._block_manager if k_t is None else None,
+            _device=target,
+            _dtype=self._dtype,
         )
+
+    def __repr__(self) -> str:
+        mat = "materialized" if self.has_materialized_kv else "pool-backed"
+        return f"CanonicalChunk(id={self.chunk_id[:12]}, len={self.length}, {mat})"
 
 
 class SinkCanonicalizer:
@@ -63,6 +237,12 @@ class SinkCanonicalizer:
                 self.sink_token_ids.append(198)  # pad with newline
         else:
             self.sink_token_ids = DEFAULT_QWEN_SINK_IDS[:num_sink_tokens]
+
+    @property
+    def sink_hash(self) -> str:
+        """Short deterministic hash of the sink prefix configuration."""
+        data = ",".join(str(i) for i in self.sink_token_ids).encode("utf-8")
+        return hashlib.sha256(data).hexdigest()[:12]
 
     @staticmethod
     def compute_chunk_hash(token_ids: Union[torch.Tensor, List[int]]) -> str:
@@ -111,19 +291,21 @@ class SinkCanonicalizer:
         full_lse: torch.Tensor,
         chunk_token_ids: torch.Tensor,
         metadata: Optional[Dict] = None,
+        q_probe_full: Optional[torch.Tensor] = None,
     ) -> CanonicalChunk:
         """Strips the 4 sink positions and packages the canonical chunk.
 
         Args:
             full_k: (num_layers, num_kv_heads, total_len, head_dim) or (layers, batch, kv_heads, seq_len, head_dim)
             full_v: same shape as full_k
-            full_lse: (num_layers, num_heads, total_len) or (layers, batch, heads, seq_len)
+            full_lse: (num_layers, num_heads, total_len) or (layers, batch, heads, seq_len) or (num_heads, total_len)
             chunk_token_ids: (L_c,) token ids of the chunk
             metadata: optional dict
+            q_probe_full: optional Layer-1 rotated queries (num_heads, total_len, head_dim)
         """
         s = self.num_sink_tokens
-        
-        # Normalize shapes: ensure seq_len is along dim -2
+
+        # Normalize shapes: ensure seq_len is along dim -2 for KV, dim -1 for LSE
         k_clean = full_k[..., s:, :]
         v_clean = full_v[..., s:, :]
         lse_clean = full_lse[..., s:]
@@ -132,14 +314,29 @@ class SinkCanonicalizer:
         if k_clean.dim() == 5 and k_clean.shape[1] == 1:
             k_clean = k_clean.squeeze(1)
             v_clean = v_clean.squeeze(1)
-            lse_clean = lse_clean.squeeze(1)
+            if lse_clean.dim() == 4 and lse_clean.shape[1] == 1:
+                lse_clean = lse_clean.squeeze(1)
 
-        # Ensure float16 for KV, float32 for LSE
-        k_clean = k_clean.to(dtype=torch.float16)
-        v_clean = v_clean.to(dtype=torch.float16)
+        # Preserve bfloat16 natively when provided; otherwise normalize to float16
+        kv_dtype = torch.bfloat16 if full_k.dtype == torch.bfloat16 else torch.float16
+        k_clean = k_clean.to(dtype=kv_dtype)
+        v_clean = v_clean.to(dtype=kv_dtype)
         lse_clean = lse_clean.to(dtype=torch.float32)
 
+        q_probe = None
+        if q_probe_full is not None:
+            q_probe = q_probe_full[..., s:, :]
+            if q_probe.dim() == 4 and q_probe.shape[0] == 1:
+                q_probe = q_probe.squeeze(0)
+            q_probe = q_probe.to(dtype=kv_dtype).detach()
+
+        l1_idx = min(1, k_clean.shape[0] - 1)
+        k_probe = k_clean[l1_idx].detach()
+        lse_layer1 = lse_clean[l1_idx].detach() if lse_clean.dim() == 3 else lse_clean.detach()
+
         raw_ids = chunk_token_ids.squeeze() if chunk_token_ids.dim() > 1 else chunk_token_ids
+        if raw_ids.dim() == 0:
+            raw_ids = raw_ids.unsqueeze(0)
         length = raw_ids.shape[0]
         canonical_positions = torch.arange(s, s + length, dtype=torch.long, device=raw_ids.device)
         chunk_id = self.compute_chunk_hash(raw_ids)
@@ -153,4 +350,7 @@ class SinkCanonicalizer:
             canonical_positions=canonical_positions,
             length=length,
             metadata=metadata or {},
+            q_probe=q_probe,
+            k_probe=k_probe,
+            lse_layer1=lse_layer1,
         )

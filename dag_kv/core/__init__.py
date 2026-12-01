@@ -14,7 +14,9 @@ from .sink_canonicalizer import (
 from .lse_probe import (
     LSEProbe,
     compute_lse_perturbation,
+    select_adaptive_bridge_tokens,
     select_bridge_tokens,
+    select_submodular_bridge_tokens,
 )
 from .block_manager import (
     BlockManager,
@@ -37,6 +39,8 @@ __all__ = [
     "LSEProbe",
     "compute_lse_perturbation",
     "select_bridge_tokens",
+    "select_submodular_bridge_tokens",
+    "select_adaptive_bridge_tokens",
     "BlockManager",
     "OffsetBlockTable",
     "LogicalBlock",
