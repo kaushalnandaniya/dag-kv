@@ -1,6 +1,6 @@
 """DAG-KV: Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE & LSE-Bounded Sparse Bridge Repair."""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 from .chunkers.ast_chunker import ASTCodeChunker, ASTDeltaCache, DeltaSyncStats
 from .chunkers.document_chunker import MarkdownChunker, SlidingDocumentChunker
@@ -18,6 +18,9 @@ from .core.sink_canonicalizer import CanonicalChunk, SinkCanonicalizer
 from .devices.device_manager import DeviceInfo, DeviceManager, get_device_manager
 from .devices.shard_config import QuantizationMode, ShardConfig, TopologyMode
 from .integrations.huggingface import DAGKVModelWrapper, patch_hf_model
+from .integrations.langchain import DAGKVDocumentCache, DAGKVLangChainRunnable
+from .integrations.llamaindex import DAGKVNodeCache, DAGKVResponseSynthesizer
+from .integrations.mcp_server import DAGKVMCPServer
 from .integrations.vllm import (
     DAGKVvLLMAttentionAdapter,
     DAGKVvLLMBlockManagerPlugin,
@@ -32,7 +35,8 @@ from .kernels.dispatch import (
 )
 from .models.auto_engine import AutoDAGKVEngine
 from .models.base_engine import DAGKVEngine
-from .models.deepseek_engine import DeepSeekDAGKVEngine
+from .models.cuda_graph_runner import CUDAGraphDecodeRunner
+from .models.deepseek_engine import DeepSeekDAGKVEngine, adjoint_mla_paged_attention
 from .models.gemma_engine import Gemma2DAGKVEngine
 from .models.llama_engine import LlamaDAGKVEngine
 from .models.mistral_engine import MistralDAGKVEngine
@@ -76,6 +80,11 @@ __all__ = [
     "TopologyMode",
     "DAGKVModelWrapper",
     "patch_hf_model",
+    "DAGKVDocumentCache",
+    "DAGKVLangChainRunnable",
+    "DAGKVNodeCache",
+    "DAGKVResponseSynthesizer",
+    "DAGKVMCPServer",
     "DAGKVvLLMBlockManagerPlugin",
     "DAGKVvLLMAttentionAdapter",
     "DAGKVvLLMKVConnector",
@@ -86,12 +95,14 @@ __all__ = [
     "is_triton_available",
     "DAGKVEngine",
     "AutoDAGKVEngine",
+    "CUDAGraphDecodeRunner",
     "Qwen2DAGKVEngine",
     "Qwen3DAGKVEngine",
     "LlamaDAGKVEngine",
     "MistralDAGKVEngine",
     "Gemma2DAGKVEngine",
     "DeepSeekDAGKVEngine",
+    "adjoint_mla_paged_attention",
     "ShardedDAGKVEngine",
     "DiskKVCache",
     "PinnedCPUPool",
