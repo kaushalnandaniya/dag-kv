@@ -18,6 +18,24 @@ import triton.language as tl
 from .triton_adjoint_paged_attn import _supports_native_bf16, get_cos_sin_cache
 
 
+_DEVICE_FP8_CACHE = {}
+
+
+def _supports_native_fp8(device: torch.device) -> bool:
+    """Returns True on Ada (sm_89) and Hopper (sm_90+) supporting native FP8 E4M3 Tensor Cores."""
+    dev = torch.device(device)
+    cached = _DEVICE_FP8_CACHE.get(dev)
+    if cached is not None:
+        return cached
+    try:
+        major, minor = torch.cuda.get_device_capability(dev)
+        res = (major > 8) or (major == 8 and minor >= 9)
+    except Exception:
+        res = False
+    _DEVICE_FP8_CACHE[dev] = res
+    return res
+
+
 @triton.jit
 def _triton_adjoint_prefill_fp_kernel(
     Q_ptr,              # (B, H, Q_LEN, D) FP16/BF16
@@ -183,6 +201,7 @@ def _triton_adjoint_prefill_int8_kernel(
     num_heads: tl.constexpr, num_kv_heads: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_SIZE: tl.constexpr, HEAD_DIM: tl.constexpr,
     SOFTCAP: tl.constexpr, SLIDING_WINDOW: tl.constexpr, USE_FP16_DOT: tl.constexpr,
+    USE_FP8_DOT: tl.constexpr,
 ):
     """Tiled BLOCK_M=16 Adjoint Prefill for INT8 / FP8 KV pools."""
     cur_batch = tl.program_id(0)
@@ -246,7 +265,9 @@ def _triton_adjoint_prefill_int8_kernel(
             ).to(tl.float32)
 
             k_deq_t = k_q_t * k_sc[None, :]
-            if USE_FP16_DOT:
+            if USE_FP8_DOT:
+                scores = tl.dot(q_adj.to(tl.float8e4nv), k_q_t.to(tl.float8e4nv), out_dtype=tl.float32) * k_sc[None, :] * sm_scale
+            elif USE_FP16_DOT:
                 scores = tl.dot(q_adj.to(tl.float16), k_deq_t.to(tl.float16), out_dtype=tl.float32) * sm_scale
             else:
                 scores = tl.dot(q_adj, k_deq_t, input_precision="ieee") * sm_scale
@@ -393,6 +414,11 @@ def triton_adjoint_prefill_attention(
         if is_int8_or_fp8:
             ks = (k_scales.squeeze(-1) if k_scales.dim() == 4 else k_scales).to(cdt)
             vs = (v_scales.squeeze(-1) if v_scales.dim() == 4 else v_scales).to(cdt)
+            use_fp8_dot = bool(
+                fp8_dt is not None
+                and k_pool.dtype == fp8_dt
+                and _supports_native_fp8(q.device)
+            )
             _triton_adjoint_prefill_int8_kernel[grid](
                 q_in, q_positions, k_pool, v_pool, ks, vs, out,
                 block_tables, offset_tables, block_start_tables, valid_lens_tables,
@@ -416,6 +442,7 @@ def triton_adjoint_prefill_attention(
                 BLOCK_M=BLOCK_M, BLOCK_SIZE=block_size, HEAD_DIM=head_dim,
                 SOFTCAP=float(attn_logit_softcapping), SLIDING_WINDOW=int(sliding_window),
                 USE_FP16_DOT=use_fp16_dot,
+                USE_FP8_DOT=use_fp8_dot,
                 num_warps=4, num_stages=2,
             )
         else:

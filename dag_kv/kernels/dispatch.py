@@ -123,6 +123,25 @@ def adjoint_paged_attention(
         except Exception as exc:
             logger.warning("Triton FP16/BF16 decode fallback triggered: %s", exc)
 
+    if (
+        k_scales is None
+        and q.device.type == "mps"
+        and k_pool.device.type == "mps"
+    ):
+        try:
+            from .mlx_backend import is_mlx_available, mlx_adjoint_paged_attention
+            if is_mlx_available():
+                return mlx_adjoint_paged_attention(
+                    q=q, k_pool=k_pool, v_pool=v_pool, block_tables=block_tables,
+                    offset_tables=offset_tables, seq_lens=seq_lens, sm_scale=sm_scale,
+                    base=base, block_start_tables=block_start_tables,
+                    valid_lens_tables=valid_lens_tables,
+                    attn_logit_softcapping=attn_logit_softcapping,
+                    sliding_window=sliding_window, inv_freq=inv_freq,
+                )
+        except Exception as exc:
+            logger.warning("MLX fallback triggered: %s", exc)
+
     return pytorch_adjoint_paged_attention(
         q=q, k_pool=k_pool, v_pool=v_pool, block_tables=block_tables,
         offset_tables=offset_tables, seq_lens=seq_lens, sm_scale=sm_scale,

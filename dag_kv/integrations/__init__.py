@@ -10,6 +10,7 @@ from .vllm import (
     DAGKVvLLMKVConnector,
     VLLMBlockMapping,
 )
+from .vllm_plugin import DAGKVvLLMConnector
 
 __all__ = [
     "DAGKVModelWrapper",
@@ -22,5 +23,6 @@ __all__ = [
     "DAGKVvLLMBlockManagerPlugin",
     "DAGKVvLLMAttentionAdapter",
     "DAGKVvLLMKVConnector",
+    "DAGKVvLLMConnector",
     "VLLMBlockMapping",
 ]

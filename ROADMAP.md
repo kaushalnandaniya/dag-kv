@@ -18,30 +18,32 @@ DAG-KV aims to make **position-decoupled, order-invariant KV caching** a standar
 
 ---
 
-## Shipped — `v0.5.0` (Current PyPI Release — Adoption & Ecosystem)
+## Shipped — `v0.5.0` (Adoption & Ecosystem)
 - [x] **DeepSeek MLA Decoupled Adjoint RoPE:** Apply $\mathcal{R}(-\Delta_b)$ strictly to the decoupled RoPE slice ($k_R$) while leaving compressed latent KV ($c_{KV}$) untouched
-- [x] **CUDA Graph Decode Runner:** Static-buffer CUDA Graph capture/replay for low-latency GPU decode
+- [x] **CUDA Graph Decode Runner:** Static-buffer CUDA Graph capture/replay (**2.17× faster** B=1 K8V4 decode at **63.6 tok/s**, `0.000000` max diff)
 - [x] **Ecosystem Integrations:** LangChain, LlamaIndex, and Model Context Protocol (MCP) server (`dag-kv mcp`)
-- [x] **Optional Tree-sitter Backend:** Exact multi-language AST chunking when `tree-sitter` is installed
-- [x] **Developer Experience:** `examples/` cookbook, interactive visualizer, Google Colab T4 notebook, Grafana dashboard, Docker Compose stack, and MkDocs docs site
-- [ ] **Zero-Fork vLLM v1 E2E Plugin CI:** End-to-end multi-document RAG verification inside live `vllm serve`
-- [ ] **Modern GPU Benchmarks:** Verified Ampere/Ada/Hopper (`A100`, `4090`, `H100`) BF16/FP8 Tensor Core numbers
-- [ ] **Head-to-Head Public Benchmark Suite:** Apples-to-apples LongBench, RULER (4K–32K), and RepoBench comparison vs. vLLM APC, SGLang RadixAttention, and CacheBlend
+- [x] **Optional Tree-sitter Backend:** Exact multi-language AST chunking verified live with `tree-sitter-language-pack` (TypeScript, Rust, Go, etc.)
+- [x] **Developer Experience:** `examples/` cookbook, interactive visualizer, Google Colab T4 notebook, Grafana dashboard, Docker Compose stack, and live MkDocs docs site
 
 ---
 
-## Planned — `v0.6.0` (Research & Local Dev)
-- [ ] **Apple Silicon MLX / Metal Kernel Backend** for native M2/M3/M4 acceleration
-- [ ] **Tensor Parallelism (TP)** alongside Pipeline Sharding for 32B–70B models
-- [ ] **8-Page arXiv Preprint** (`cs.CL` / `cs.DC`) + single-command paper reproduction harness
-- [ ] **Paged FP8 Tensor Core Prefill** (`sm_89` / `sm_90` `tl.dot` E4M3)
+## Shipped — `v0.6.0` (Current PyPI Release — Full End-to-End Production Stack)
+- [x] **Zero-Fork vLLM General Plugin (`vllm.general_plugins`):** Auto-registered `DAGKVvLLMConnector` subclassing real `KVConnectorBase` (vLLM v0 & v1 lifecycle, live-verified bit-exact roundtrip against `vllm 0.6.6.post1`)
+- [x] **Fused Triton DeepSeek MLA Kernel (`triton_mla_adjoint_attn.py`):** Expanded & absorbed DeepSeek-V3 compressed latent (`d_c=512, d_r=64`) decode — **152.5× faster** than PyTorch (`1.152 ms`, `1e-6` max diff on RTX 2080 Ti)
+- [x] **Live Head-to-Head vs. Real vLLM APC (`benchmarks/bench_vs_vllm_apc.py`):** Beats live `vllm 0.6.6.post1` APC by **1.73×** on permuted 2.7K RULER TTFT (`219.4 ms` vs `380.5 ms`, `3/3 EM`) and **1.55×** on live IDE edits (`92.7%` AST reuse)
+- [x] **In-Process Megatron Tensor Parallelism (`TensorParallelDAGKVEngine`):** Live-verified TP=2 on dual RTX 2080 Ti (`max_diff = 4.9e-4`, `100%` top-1 agreement, ½ KV pool per GPU)
+- [x] **4-Tier Cluster KV Fabric (`dag_kv/persistence/remote_store.py`):** Zero-dependency `dag-kv cache-node` daemon + `SharedHTTPKVStore`, `RedisKVStore`, `S3KVStore`, and Tier-4 `DiskKVCache` integration (live-verified zero-prefill cross-GPU sharing)
+- [x] **Frozen On-Disk & Wire Schema v1 (`SCHEMA_VERSION = "1.0"`):** Automatic legacy v0.x migration and incompatible-major rejection
+- [x] **OpenTelemetry Distributed Tracing (`dag_kv/observability/tracing.py`):** Real OTel span instrumentation with graceful no-op fallback
+- [x] **Apple Silicon MLX Backend (`mlx_backend.py`) & Ada/Hopper Native FP8 Tensor Core Prefill (`sm_89+`):** Implemented and routed automatically via `dispatch.py`
+- [x] **Self-Contained arXiv LaTeX Package (`paper/arxiv/main.tex` + `references.bib`):** Full mathematical proofs (Theorems 1–3) + refreshed 3-page PDF (`paper/dag_kv_paper.pdf`)
 
 ---
 
-## Planned — `v1.0.0` (Cluster-Scale DAG KV Fabric)
-- [ ] **Distributed Tier-3 KV Fabric** over Redis, S3, NIXL, and RDMA for multi-node shared canonical pools
-- [ ] **OpenTelemetry Tracing** + production autoscaling metrics
-- [ ] **Frozen Wire & On-Disk Schemas** with backwards-compatibility guarantees for `DiskKVCache` and HTTP/vLLM APIs
+## Future Hardware & Scale Milestones (`v1.0.0+`)
+- [ ] **Modern Accelerator Silicon Benchmarks:** Direct profiling of Ada/Hopper (`RTX 4090`, `A100`, `H100`, `B200`) native FP8 Tensor Core prefill and Apple M2/M3/M4 Metal/MLX throughput on physical target hardware
+- [ ] **RDMA / NIXL Transport:** Ultra-low-latency GPU-Direct RDMA / NIXL backend for `RemoteKVStore` alongside HTTP, Redis, and S3
+- [ ] **Extended External Benchmark Matrix:** 16K–64K LongBench / RepoBench apples-to-apples comparisons against SGLang RadixAttention and CacheBlend on 80 GB GPUs
 
 ---
 

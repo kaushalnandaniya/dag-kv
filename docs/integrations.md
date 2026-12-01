@@ -1,18 +1,24 @@
 # Ecosystem Integrations
 
-## vLLM (`KVConnector` & `AttentionAdapter`)
+## Zero-Fork vLLM Plugin (`vllm.general_plugins`)
 
+Installing `dag-kv` automatically registers the `vllm.general_plugins` entry point (`dag_kv.integrations.vllm_plugin:register`). When vLLM boots and runs `vllm.plugins.load_general_plugins()`, `DAGKVvLLMConnector` (subclassing vLLM's `KVConnectorBase`) is auto-registered for both **vLLM v0 (`0.6.x`)** and **vLLM v1**:
+
+```bash
+pip install dag-kv
+vllm serve Qwen/Qwen2.5-3B-Instruct \
+  --kv-transfer-config '{"kv_connector":"DAGKVConnector","kv_role":"kv_both"}'
+```
+
+Programmatic vLLM building blocks are also exposed directly:
 ```python
 from dag_kv.integrations.vllm import (
     DAGKVvLLMBlockManagerPlugin,
     DAGKVvLLMAttentionAdapter,
     DAGKVvLLMKVConnector,
 )
+from dag_kv import DAGKVvLLMConnector
 ```
-
-- `DAGKVvLLMBlockManagerPlugin`: SHA256 canonical block registry with CoW reference tracking and RoPE delta mapping.
-- `DAGKVvLLMAttentionAdapter`: Supports both DAG-KV `(B, KVH, BS, D)` and vLLM `(B, BS, KVH, D)` cache layouts.
-- `DAGKVvLLMKVConnector`: vLLM v1 `KVConnectorBase_V1` lifecycle (`get_num_new_matched_tokens`, `update_state_after_alloc`, `start_load_kv`, `save_kv_layer`) backed by `DiskKVCache`.
 
 ## LangChain
 

@@ -36,21 +36,38 @@ def adjoint_mla_paged_attention(
     block_start_tables: Optional[torch.Tensor] = None,
     valid_lens_tables: Optional[torch.Tensor] = None,
     inv_freq: Optional[torch.Tensor] = None,
+    prefer_triton: bool = True,
 ) -> torch.Tensor:
     """Exact Query-Side Adjoint RoPE PagedAttention for DeepSeek MLA.
+
+    Automatically dispatches to the fused Triton kernel (`triton_adjoint_mla_paged_attention`)
+    on CUDA GPUs and falls back cleanly to vectorized PyTorch on CPU/MPS.
 
     Supports both:
     - Expanded MLA: `k_nope_pool` `(N, KVH, BS, d_nope)`, `v_pool` `(N, KVH, BS, d_v)`
     - Absorbed Latent MLA: `q_nope` `(B, H, 1, kv_lora_rank)`, `k_nope_pool` = `v_pool` = `c_kv_pool`
       `(N, 1, BS, kv_lora_rank)`, and shared MQA `k_rope_pool` `(N, 1, BS, d_rope)`.
-
-    Args:
-        q_nope: `(B, H, 1, d_nope)` unrotated query content (or absorbed `W_UK^T q_nope`).
-        q_rope: `(B, H, 1, d_rope)` globally rotated RoPE query slice.
-        k_nope_pool: `(num_blocks, kvh_nope, block_size, d_nope)` read-only canonical NoPE/latent pool.
-        k_rope_pool: `(num_blocks, kvh_rope, block_size, d_rope)` read-only canonical RoPE key pool.
-        v_pool: `(num_blocks, kvh_v, block_size, d_v)` read-only canonical Value (or latent `c_kv`) pool.
     """
+    if prefer_triton and q_nope.is_cuda and k_nope_pool.is_cuda and k_rope_pool.is_cuda:
+        try:
+            from dag_kv.kernels.triton_mla_adjoint_attn import triton_adjoint_mla_paged_attention
+            return triton_adjoint_mla_paged_attention(
+                q_nope=q_nope,
+                q_rope=q_rope,
+                k_nope_pool=k_nope_pool,
+                k_rope_pool=k_rope_pool,
+                v_pool=v_pool,
+                block_tables=block_tables,
+                offset_tables=offset_tables,
+                seq_lens=seq_lens,
+                sm_scale=sm_scale,
+                base=base,
+                block_start_tables=block_start_tables,
+                valid_lens_tables=valid_lens_tables,
+                inv_freq=inv_freq,
+            )
+        except Exception:
+            pass
     bsz, num_heads, _, d_nope = q_nope.shape
     d_rope = q_rope.shape[-1]
     block_size = k_rope_pool.shape[2]

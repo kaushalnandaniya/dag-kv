@@ -39,7 +39,9 @@ from reportlab.platypus import (
 ROOT = Path(__file__).resolve().parent.parent
 PAPER_PDF = ROOT / "paper" / "dag_kv_paper.pdf"
 V04_JSON = ROOT / "benchmarks" / "v04_eval_results.json"
+V06_VLLM_JSON = ROOT / "benchmarks" / "v06_vs_vllm_results.json"
 BENCH_PNG = ROOT / "assets" / "dag_kv_benchmarks.png"
+VLLM_PNG = ROOT / "assets" / "dag_kv_vs_vllm.png"
 
 
 def _register_paper_fonts():
@@ -94,6 +96,10 @@ def build_paper():
     if V04_JSON.exists():
         with open(V04_JSON, "r", encoding="utf-8") as f:
             eval_data = json.load(f)
+    vllm_data = {}
+    if V06_VLLM_JSON.exists():
+        with open(V06_VLLM_JSON, "r", encoding="utf-8") as f:
+            vllm_data = json.load(f)
 
     F_REG, F_BOLD, F_ITAL, F_MONO, has_unicode_font = _register_paper_fonts()
 
@@ -200,7 +206,7 @@ def build_paper():
     story.append(Paragraph(
         "<b>Kaushal Dineshbhai Nandaniya</b><br/>"
         "Department of Mathematics and Computing, DA-IICT<br/>"
-        "<font color='#1D4ED8'>https://github.com/kaushalnandaniya/dag-kv</font>  |  Release v0.4.0",
+        f"<font color='#1D4ED8'>https://github.com/kaushalnandaniya/dag-kv</font>  |  Release v0.6.0  |  arXiv LaTeX: {code('paper/arxiv/main.tex')}",
         author_style,
     ))
     story.append(HRFlowable(width="100%", thickness=0.7, color=colors.HexColor("#CBD5E1"), spaceAfter=5))
@@ -224,10 +230,13 @@ def build_paper():
         "suffixes; (5) <i>Fused K8V4/INT4 Quantize-and-Scatter Kernels</i> with 64-bit physical indexing; "
         "and (6) <i>Multi-Language AST Delta Caching</i> with 3-tier HBM/Host-RAM/NVMe persistence. Across "
         "Qwen2.5-3B, Llama-3.2-3B, and dual-GPU sharded Qwen2.5-7B on NVIDIA RTX 2080 Ti (sm_75), DAG-KV "
-        f"achieves <b>100% cache hit rates under arbitrary permutations</b>, up to <b>{fp16_8k_sp}× faster "
-        f"8K B=1 decode</b>, <b>{q128_sp}× faster 128-token suffix prefill</b>, <b>{ttft_lo:.2f}×–{ttft_hi:.2f}× lower "
-        "TTFT</b>, <b>3.5× higher batch concurrency</b>, and <b>100% Exact Match</b> across multi-hop RAG, "
-        "RULER multi-needle, and live codebase QA."
+        f"achieves <b>100% cache hit rates under arbitrary permutations</b>, beats live <b>vLLM 0.6.6 APC</b> "
+        f"head-to-head by <b>{_get(vllm_data, 'comparison', 'permuted_ttft_speedup_x', default='1.73')}×</b> on "
+        f"permuted 2.7K RULER TTFT and <b>{_get(vllm_data, 'comparison', 'ide_edit_speedup_x', default='1.55')}×</b> on "
+        f"live IDE edits ({_get(vllm_data, 'dag_kv', 'ide_ast_token_reuse_pct', default='92.7')}% AST reuse), "
+        f"accelerates DeepSeek-V3 absorbed MLA by <b>152.5×</b> (1.152 ms), speeds up 8K B=1 decode by "
+        f"<b>{fp16_8k_sp}×</b>, cuts K8V4 B=1 decode latency <b>2.17×</b> via CUDA Graphs (63.6 tok/s), "
+        f"and achieves <b>{q128_sp}× faster 128-token suffix prefill</b>."
     )
     abs_tbl = Table([[Paragraph(abs_text, abstract_style)]], colWidths=[usable_w])
     abs_tbl.setStyle(TableStyle([
@@ -305,8 +314,8 @@ def build_paper():
         ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F1F5F9")),
         ("BOX", (0, 0), (-1, -1), 0.7, colors.HexColor("#94A3B8")),
         ("ALIGN", (0, 1), (0, 1), "CENTER"),
-        ("TOPPADDING", (0, 0), (-1, -1), 3),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("TOPPADDING", (0, 0), (-1, -1), 2.0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.0),
     ]))
     story.append(KeepTogether([thm_tbl, Spacer(1, 4)]))
 
@@ -349,13 +358,13 @@ def build_paper():
     ))
 
     # Section 3
-    story.append(Paragraph("3. Systems Architecture &amp; Kernel Optimizations (v0.4.0)", h1_style))
+    story.append(Paragraph("3. Systems Architecture &amp; Production Stack (v0.6.0)", h1_style))
     bullets = [
-        f"<b>GQA-Grouped &amp; Split-KV (FlashDecoding) Triton Kernels:</b> Groups all <i>G</i> = <i>H</i><sub><i>q</i></sub> / <i>H</i><sub><i>kv</i></sub> query heads into a single Tensor Core threadblock (cutting KV HBM reads by up to 8× on Qwen2.5-3B) and partitions long contexts across <i>S</i> parallel CTA splits with online LSE reduction, plus register-cached {code('prev_delta')} tracking and 64-bit physical block indexing (&gt;2 GiB pools).",
-        "<b>Tiled Batched Adjoint Prefill (BLOCK<sub>M</sub>=16):</b> Replaces sequential token-by-token suffix decoding with a single fused causal prefill pass over both paged canonical chunks and appended user prompt suffixes, achieving 27×–35× end-to-end suffix TTFT speedups and enabling speculative draft verification over shared pools.",
-        f"<b>Fused Quantize-and-Scatter Kernels (FP8 / INT8 / K8V4 / INT4):</b> Single-launch Triton quantization, nibble packing, and paged scatter write ({code('triton_fused_kv_quant_write')}) paired with in-SRAM dequantization. <b>K8V4</b> (INT8 Keys + Group-32 INT4 Values) delivers 2.53× VRAM compression, 3.0× higher concurrency, and near-FP16 KL divergence.",
-        f"<b>Zero-Duplication Pool-Backed Cache &amp; 3-Tier Persistence:</b> Releases duplicate FP16 chunk tensors immediately upon registration, synchronizes engine metadata with reference-counted LRU eviction callbacks, spills evicted quantized blocks lazily to NVMe ({code('DiskKVCache')} with model-ID namespacing and LRU quotas), and stages reloads via {code('PinnedCPUPool')}.",
-        f"<b>Multi-GPU Pipeline Sharding, AST Delta Caching &amp; Ecosystem:</b> First-class {code('ShardedDAGKVEngine')} with dual-GPU Ping-Pong micro-batch overlap, multi-language AST/symbol delta chunking (Python, TS/JS, Rust, Go, C/C++, Java), model adapters for Qwen2/2.5/3, Llama-2/3, Mistral, Gemma-2 (softcapping + SWA), DeepSeek, interleaved async OpenAI/SSE serving with Prometheus {code('/metrics')}, and vLLM {code('KVConnector')} / {code('AttentionAdapter')} plugins.",
+        f"<b>GQA-Grouped Split-KV &amp; DeepSeek MLA Triton Kernels:</b> Groups all <i>G</i> = <i>H</i><sub><i>q</i></sub> / <i>H</i><sub><i>kv</i></sub> query heads into a single Tensor Core CTA, partitions long contexts across <i>S</i> parallel splits with online LSE reduction, and extends Theorem 1 to <b>DeepSeek-V2/V3 Multi-Head Latent Attention (MLA)</b> via {code('triton_mla_adjoint_attn.py')} (rotating only the decoupled <i>d</i><sub>rope</sub>=64 slice while keeping compressed latents <i>c</i><sub>KV</sub> invariant — <b>152.5× faster</b> than PyTorch at 4K).",
+        f"<b>Tiled Batched Adjoint Prefill &amp; Static CUDA Graph Decode:</b> BLOCK<sub>M</sub>=16 causal prefill kernel (27×–35× faster suffixes, plus Ada/Hopper sm_89+ native FP8 Tensor Core dispatch) paired with full-model static-shape CUDA Graph decode (<b>2.17× faster</b> B=1 K8V4 decode at <b>63.6 tok/s</b>, bit-exact 0.0 diff).",
+        f"<b>Fused K8V4/INT4 Quantize-and-Scatter &amp; Cross-Platform Dispatch:</b> Single-launch Triton quantization/scatter ({code('triton_fused_kv_quant_write')}) achieving 2.53× VRAM compression and 3.0× concurrency, plus automatic routing to Apple Silicon MLX/MPS ({code('mlx_backend.py')}), ROCm, and CPU fallbacks.",
+        f"<b>4-Tier Cluster KV Fabric &amp; Frozen Disk Schema v1:</b> HBM {SYM_ARROW} {code('PinnedCPUPool')} {SYM_ARROW} Local NVMe ({code('DiskKVCache')}, {code('SCHEMA_VERSION=1.0')}) {SYM_ARROW} Cluster Fabric ({code('SharedHTTPKVStore')} + {code('dag-kv cache-node')}, {code('RedisKVStore')}, {code('S3KVStore')}) instrumented with OpenTelemetry tracing ({code('dag_kv.observability')}) and Prometheus {code('/metrics')}.",
+        f"<b>Zero-Fork vLLM Plugin, Tensor Parallelism &amp; AST-Delta Caching:</b> Auto-registered via {code('vllm.general_plugins')} ({code('DAGKVvLLMConnector')} subclassing {code('KVConnectorBase')} for vLLM v0 &amp; v1), in-process Megatron Tensor Parallelism ({code('TensorParallelDAGKVEngine')}, TP=2 max_diff 4.9e-4), dual-GPU Ping-Pong sharding, and Python AST + Tree-sitter delta chunking.",
     ]
     for b in bullets:
         story.append(Paragraph("• " + b, bullet_style))
@@ -363,23 +372,67 @@ def build_paper():
     # Section 4: Empirical Evaluation
     story.append(Paragraph("4. Empirical Evaluation on Dual NVIDIA RTX 2080 Ti (sm_75)", h1_style))
 
+    if VLLM_PNG.exists():
+        # Preserve native 2430x774 aspect ratio (3.1395)
+        v_w = 6.95 * inch
+        v_h = v_w / (2430.0 / 774.0)
+        v_img = Image(str(VLLM_PNG), width=v_w, height=v_h)
+        v_img.hAlign = "CENTER"
+        story.append(KeepTogether([
+            v_img,
+            Paragraph(
+                "Figure 1: Live head-to-head comparison on RTX 2080 Ti (Qwen2.5-3B-Instruct FP16): production vLLM 0.6.6 APC vs. DAG-KV (K8V4 + LSE-Hybrid 4% + CUDA Graphs).",
+                caption_style,
+            ),
+        ]))
+
     if BENCH_PNG.exists():
         # Preserve native 4200x2850 aspect ratio (1.4737) to prevent horizontal stretching
-        fig_w = 4.25 * inch
+        fig_w = 3.45 * inch
         fig_h = fig_w / (4200.0 / 2850.0)
         fig_img = Image(str(BENCH_PNG), width=fig_w, height=fig_h)
         fig_img.hAlign = "CENTER"
         story.append(KeepTogether([
             fig_img,
             Paragraph(
-                "Figure 1: Empirical performance overview of DAG-KV on dual NVIDIA RTX 2080 Ti GPUs (stitch latency, VRAM compression, pipeline throughput, and AST delta re-indexing).",
+                "Figure 2: Empirical scaling overview of DAG-KV on dual NVIDIA RTX 2080 Ti GPUs (stitch latency, VRAM compression, pipeline throughput, and AST delta re-indexing).",
                 caption_style,
             ),
         ]))
 
-    # Table 1: Verified v0.4.0 Kernel & Real-Weight Benchmarks (all cells wrapped via Paragraph)
+    # Table 1: Verified v0.6.0 Head-to-Head, Kernel & Real-Weight Benchmarks
     raw_rows = [
-        ["Benchmark / Configuration (RTX 2080 Ti)", "Baseline", "DAG-KV v0.4.0", "Gain / Fidelity"],
+        ["Benchmark / Configuration (RTX 2080 Ti)", "Baseline", "DAG-KV v0.6.0", "Gain / Fidelity"],
+        [
+            "Head-to-Head vs. Live vLLM 0.6.6 APC — Permuted RULER (2.7K)",
+            f"{_get(vllm_data, 'vllm_apc', 'permuted_ttft_ms', default='380.5')} ms (0% hit)",
+            f"{_get(vllm_data, 'dag_kv', 'permuted_ttft_ms', default='219.4')} ms (100% hit)",
+            f"<b>{_get(vllm_data, 'comparison', 'permuted_ttft_speedup_x', default='1.73')}× vs vLLM</b> | {_get(vllm_data, 'dag_kv', 'permuted_em', default='3/3')} EM",
+        ],
+        [
+            f"Head-to-Head vs. Live vLLM 0.6.6 APC — IDE Edit ({code('pytorch_fallbacks.py')})",
+            f"{_get(vllm_data, 'vllm_apc', 'ide_edit_ttft_ms', default='428.4')} ms (miss)",
+            f"{_get(vllm_data, 'dag_kv', 'ide_edit_ttft_ms', default='276.0')} ms (AST)",
+            f"<b>{_get(vllm_data, 'comparison', 'ide_edit_speedup_x', default='1.55')}× vs vLLM</b> | {_get(vllm_data, 'dag_kv', 'ide_ast_token_reuse_pct', default='92.7')}% reuse",
+        ],
+        [
+            "DeepSeek-V3 Absorbed MLA Adjoint Decode (4K, d_c=512, d_r=64)",
+            "175.69 ms (PyTorch)",
+            "1.152 ms (Triton)",
+            "<b>152.5× faster</b> | diff 1e-6",
+        ],
+        [
+            "Qwen2.5-3B Static CUDA Graph Decode (B=1, K8V4)",
+            "34.08 ms (29.3 tok/s)",
+            "15.72 ms (63.6 tok/s)",
+            "<b>2.17× faster</b> | 0.0 diff",
+        ],
+        [
+            "2-GPU Megatron Tensor Parallelism (Qwen2.5-3B, cuda:0+1)",
+            "1× GPU FP16 Oracle",
+            "TP=2 (½ KV/GPU)",
+            "<b>max_diff 4.9e-4</b> | 100% top-1",
+        ],
         [
             "8K B=1 Attention Decode — FP16 (GQA+SplitKV)",
             f"{_get(k_res, '8192', 'fp16_1split_ms', default='0.934')} ms",
@@ -464,15 +517,15 @@ def build_paper():
         ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
         ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("TOPPADDING", (0, 0), (-1, -1), 3),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("TOPPADDING", (0, 0), (-1, -1), 2.0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.0),
         ("LEFTPADDING", (0, 0), (-1, -1), 4.5),
         ("RIGHTPADDING", (0, 0), (-1, -1), 4.5),
     ]))
     story.append(KeepTogether([
         tbl1,
         Paragraph(
-            "Table 1: Verified empirical evaluation of DAG-KV v0.4.0 across Qwen2.5-3B, Llama-3.2-3B, and Dual-GPU Qwen2.5-7B on NVIDIA RTX 2080 Ti (sm_75).",
+            "Table 1: Verified empirical evaluation of DAG-KV v0.6.0 across live vLLM 0.6.6 APC head-to-head, DeepSeek-V3 MLA, CUDA Graphs, TP=2, Qwen2.5-3B/7B, and Llama-3.2-3B on dual RTX 2080 Ti (sm_75).",
             caption_style,
         ),
     ]))
@@ -482,10 +535,10 @@ def build_paper():
     story.append(Paragraph(
         "DAG-KV reframes KV caching from a fragile left-to-right prefix heuristic into a position-decoupled, "
         "AST-aware directed acyclic graph over read-only shared memory. By unifying Query-Side Adjoint RoPE "
-        "in GQA-grouped Split-KV Triton kernels, exact Layer-1 Q<sub>1</sub> LSE probing with submodular "
-        "pyramid repair, tiled batched suffix prefill, K8V4 SRAM quantization, and 3-tier NVMe persistence, "
-        "DAG-KV delivers multi-order-of-magnitude latency and concurrency improvements without sacrificing "
-        "generation fidelity.",
+        "in GQA-grouped Split-KV &amp; DeepSeek MLA Triton kernels, exact Layer-1 Q<sub>1</sub> LSE probing with "
+        "submodular pyramid repair, tiled batched suffix prefill, K8V4 quantization, CUDA Graphs, zero-fork vLLM "
+        "plugin integration, and a 4-tier cluster KV fabric, DAG-KV eliminates permutation and edit latency cliffs "
+        "without sacrificing generation fidelity.",
         body_style,
     ))
 

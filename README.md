@@ -37,10 +37,11 @@ Existing prefix-caching architectures (e.g., **vLLM Automatic Prefix Caching**, 
 - **Fused Quantize-and-Scatter Kernels (FP8 / INT8 / K8V4 / INT4, v0.4.0):** Single-launch Triton quantization, nibble packing, and scatter write (`triton_fused_kv_quant_write`) with 64-bit physical indexing (`>2 GiB` pools) and in-SRAM dequantization. **K8V4** achieves **2.53× VRAM compression**, **3.0× batch concurrency**, and FP16-matching multi-hop KL.
 - **Zero-Duplication Pool-Backed Cache & 3-Tier NVMe Persistence (v0.4.0):** Releases duplicate chunk tensors immediately upon registration, syncs engine metadata via weakref LRU eviction callbacks, spills evicted quantized blocks to model-namespaced NVMe storage (`DiskKVCache` with LRU disk quotas), and stages reloads via Tier-2 `PinnedCPUPool`.
 - **Multi-GPU Pipeline Sharding & Modern Model Adapters (v0.4.0):** First-class `ShardedDAGKVEngine` with dual-GPU Ping-Pong micro-batch overlap, plus architecture adapters for **Qwen-2/2.5/3 (QK-Norm)**, **Llama-2/3**, **Mistral/Mixtral (SWA)**, **Gemma-2 (logit softcapping + alternating SWA)**, and **DeepSeek-V2/V3**.
-- **Multi-Language AST Delta & Document Chunkers (v0.4.0):** Core `ASTCodeChunker` & `ASTDeltaCache` (Python AST + TypeScript/JS, Rust, Go, C/C++, Java, Kotlin, C#) plus `MarkdownChunker` & `SlidingDocumentChunker` for live IDE re-indexing (**78.8% token reuse / 4.57× faster edits**).
-- **Interleaved Async Serving & vLLM Plugins (v0.4.0):** Continuous-batching OpenAI/SSE server (`/v1/chat/completions`, `/v1/models`, `/v1/cache/prefill`, `/v1/cache/invalidate`, Prometheus `/metrics`, sampling controls, CORS, disconnect cancellation) and vLLM `DAGKVvLLMKVConnector` / `DAGKVvLLMAttentionAdapter`.
+- **Multi-Language AST Delta & Document Chunkers (v0.4.0–v0.6.0):** Core `ASTCodeChunker` & `ASTDeltaCache` (Python AST + live-verified `tree-sitter-language-pack` for TypeScript/JS, Rust, Go, C/C++, Java) plus `MarkdownChunker` & `SlidingDocumentChunker` for live IDE re-indexing (**92.7% token reuse** on `pytorch_fallbacks.py`, **78.8% reuse / 4.57× faster** on `block_manager.py`).
+- **Fused Triton DeepSeek MLA & Static CUDA Graph Decode (v0.5.0–v0.6.0):** Decoupled Adjoint RoPE Triton kernel (`triton_mla_adjoint_attn.py`) rotating only $d_{\text{rope}}=64$ while keeping absorbed compressed latents $c_{KV}$ ($d_c=512$) invariant (**152.5× faster** than PyTorch at 4K: `1.152 ms`, `max_diff 1e-6`), paired with full-model static **CUDA Graph decode** (**2.17× faster** K8V4 `B=1` at `63.6 tok/s`, `0.000000` diff).
+- **Zero-Fork vLLM Plugin, Tensor Parallelism & 4-Tier Cluster KV Fabric (v0.6.0):** Auto-discovered `vllm.general_plugins` entry point (`DAGKVvLLMConnector` subclassing real `KVConnectorBase` for vLLM v0 & v1), in-process Megatron Tensor Parallelism (`TensorParallelDAGKVEngine`, TP=2 `max_diff 4.9e-4`, ½ KV/GPU), Apple Silicon MLX backend (`mlx_backend.py`) & `sm_89+` native FP8 Tensor Core prefill, 4-tier Cluster KV Fabric (`dag-kv cache-node`, `SharedHTTPKVStore`, `RedisKVStore`, `S3KVStore`), frozen `DiskKVCache` Schema v1 (`1.0`), and OpenTelemetry tracing (`dag_kv.observability`).
 
-> **Research Paper:** Read the complete 3-page manuscript in [`paper/dag_kv_paper.pdf`](paper/dag_kv_paper.pdf).
+> **Research Paper & arXiv LaTeX:** Read the 3-page PDF in [`paper/dag_kv_paper.pdf`](paper/dag_kv_paper.pdf) or the complete self-contained arXiv LaTeX manuscript in [`paper/arxiv/main.tex`](paper/arxiv/main.tex).
 
 ---
 
@@ -128,10 +129,26 @@ With 64-bit physical block indexing across all Triton kernels, quantized KV pool
 | 8,192 | **K8V4 (g32)** | **12** | **3.00x** | 4,242 MiB | 29.77 ms | **179.2 tok/s** | **1.98x** |
 | 8,192 | **INT4 (K8g/V32g)** | **12** | **3.00x** | 3,528 MiB | **24.30 ms** | 156.8 tok/s | **1.73x** |
 
-#### v0.4.0 End-to-End & Kernel Evaluation (`benchmarks/eval_public_benchmarks.py`, Dual RTX 2080 Ti)
+#### Head-to-Head vs. Live `vLLM 0.6.6.post1` Automatic Prefix Caching (`benchmarks/bench_vs_vllm_apc.py`, RTX 2080 Ti)
 
-| Benchmark / Configuration (RTX 2080 Ti) | Baseline | DAG-KV v0.4.0 | Measured Gain / Fidelity |
+<p align="center">
+  <img src="assets/dag_kv_vs_vllm.png" alt="Head-to-Head vLLM APC vs DAG-KV on RTX 2080 Ti" width="96%" />
+</p>
+
+| Workload (`Qwen2.5-3B-Instruct` FP16, RTX 2080 Ti) | Live vLLM 0.6.6 APC | DAG-KV (`K8V4 + LSE 4% + CUDA Graphs`) | Measured Advantage |
+|---|---:|---:|---|
+| **Same-Order Prefix Hit (control)** | **51.6 ms** | 222.2 ms | APC hits exact prefix (zero repair) |
+| **Permuted RULER 2.7K Document Cache Hit** | 0% | **100%** | **+100 pp cache reuse** |
+| **Permuted RULER 2.7K TTFT** | 380.5 ms | **219.4 ms** | **1.73x faster vs. C++ vLLM \| 3/3 EM** |
+| **Live IDE Single-Function Edit (`pytorch_fallbacks.py`)** | 428.4 ms | **276.0 ms** | **1.55x faster vs. C++ vLLM \| 92.7% AST reuse** |
+
+#### v0.4.0–v0.6.0 End-to-End, MLA, CUDA Graph & Multi-GPU Evaluation (Dual RTX 2080 Ti)
+
+| Benchmark / Configuration (RTX 2080 Ti) | Baseline | DAG-KV v0.6.0 | Measured Gain / Fidelity |
 |---|---|---|---|
+| **DeepSeek-V3 Absorbed MLA Decode (4K, `d_c=512, d_r=64`)** | 175.69 ms (PyTorch) | **1.152 ms** (Triton MLA) | **152.5x faster \| `max_diff 1e-6`** |
+| **Qwen2.5-3B `B=1` Decode — CUDA Graph (`K8V4`)** | 34.08 ms/tok (29.3 tok/s) | **15.72 ms/tok (63.6 tok/s)** | **2.17x faster \| `0.000000` max_diff** |
+| **2-GPU Megatron Tensor Parallelism (`cuda:0` + `cuda:1`)** | 1× GPU FP16 Oracle | **TP=2 (½ KV/GPU)** | **`max_diff 4.9e-4` \| 100% top-1** |
 | **8K `B=1` Attention Decode — FP16 (GQA+SplitKV)** | 0.930 ms (1-split) | **0.223 ms** (GQA+Split8) | **4.16x faster** |
 | **8K `B=1` Attention Decode — K8V4 (SplitKV-4)** | 0.903 ms (1-split) | **0.255 ms** (Split4) | **3.55x faster** |
 | **Qwen2.5-3B Suffix Prefill (`Q=128`, K8V4)** | 4,764.8 ms (serial) | **134.7 ms** (batched) | **35.38x faster** |
@@ -140,7 +157,6 @@ With 64-bit physical block indexing across all Triton kernels, quantized KV pool
 | **Qwen2.5-3B Multi-Hop Permuted RAG (K8V4 Submod 4%+Pyr)** | KL 0.0406 (8% FP16) | **KL 0.0348** (4% K8V4) | **6/6 (100%) EM \| 2.53x VRAM** |
 | **Llama-3.2-3B Multi-Hop Permuted RAG (K8V4 Submod 4%+Pyr)** | KL 0.3482 (8% FP16) | KL 0.4844 (4% K8V4) | **5/6 EM** (matches Dense Oracle) |
 | **Core `ASTDeltaCache` Live Edit (`block_manager.py`)** | 1,552.9 ms (full) | **339.9 ms** (delta) | **4.57x faster \| 78.8% reuse** |
-| **Qwen2.5-3B `B=1` Decode — CUDA Graph (`K8V4`)** | 34.08 ms/tok (29.3 tok/s) | **15.72 ms/tok (63.6 tok/s)** | **2.17x faster \| 0.000000 max_diff** |
 
 
 
@@ -288,12 +304,17 @@ Recommended Topology:
 ============================================================
 ```
 
-### Launch OpenAI-Compatible Async HTTP Server
+### Launch Multi-Node Shared Cluster KV Cache Node & Serving Replicas
 ```bash
+# 1. Start a shared Tier-4 Cluster KV Cache Node (HTTP/1.1 + Bearer auth + LRU quotas)
+dag-kv cache-node --host 0.0.0.0 --port 9100 --cache-dir /var/lib/dagkv-cluster --max-disk-gb 128
+
+# 2. Connect GPU serving replicas (or attach --redis-url / --s3-bucket)
 dag-kv serve --host 0.0.0.0 --port 8000 \
   --model Qwen/Qwen2.5-7B-Instruct --sharded \
-  --quantization k8v4 --bridge-strategy submodular --bridge-top-k 0.04 \
-  --disk-cache /tmp/dag_kv_cache --max-disk-gb 16
+  --quantization k8v4 --bridge-strategy lse_hybrid --bridge-top-k 0.04 \
+  --cuda-graphs --disk-cache /tmp/dag_kv_cache --max-disk-gb 16 \
+  --remote-cache-url http://127.0.0.1:9100
 ```
 
 Supported endpoints: `/v1/chat/completions` (SSE streaming, sampling controls, structured `dag_chunks` / `documents` / `### FILE:`), `/v1/models`, `/v1/cache/prefill` (supports AST delta mode), `/v1/cache/invalidate`, `/metrics` (Prometheus text exposition), and `/health`.
@@ -352,14 +373,21 @@ dag-kv/
 │   │   ├── pytorch_fallbacks.py      # Universal PyTorch kernels (MPS, CPU, CPU-offloaded blocks, softcap, SWA)
 │   │   ├── triton_adjoint_paged_attn.py # GQA-grouped & Split-KV FlashDecoding PagedAttention (FP16/BF16/FP8/INT8/INT4)
 │   │   ├── triton_k8v4_paged_attn.py # Fused K8V4 Split-KV decode kernel (INT8 Keys + Group-32 INT4 Values)
-│   │   ├── triton_adjoint_prefill.py # Tiled BLOCK_M=16 Batched Adjoint Prefill for prompt suffixes & verification
+│   │   ├── triton_adjoint_prefill.py # Tiled BLOCK_M=16 Batched Adjoint Prefill + sm_89+ native FP8 Tensor Cores
+│   │   ├── triton_mla_adjoint_attn.py# Fused Triton DeepSeek-V2/V3 MLA Decoupled Adjoint RoPE (152.5x speedup)
 │   │   ├── triton_kv_write.py        # Single-launch fused quantize, nibble-pack, and paged scatter write
-│   │   └── triton_sparse_stitch.py   # Fused ragged micro-prefill kernel for Bridge Tokens
+│   │   ├── triton_sparse_stitch.py   # Fused ragged micro-prefill kernel for Bridge Tokens
+│   │   └── mlx_backend.py            # Native Apple Silicon MLX Adjoint PagedAttention backend
 │   ├── integrations/
 │   │   ├── huggingface.py            # Drop-in DAGKVModelWrapper, patch_hf_model & AST-delta chat APIs
-│   │   └── vllm.py                   # DAGKVvLLMBlockManagerPlugin, AttentionAdapter & vLLM v1 KVConnector
+│   │   ├── vllm.py                   # DAGKVvLLMBlockManagerPlugin, AttentionAdapter & vLLM v1 KVConnector
+│   │   ├── vllm_plugin.py            # Zero-fork `vllm.general_plugins` entry point (`DAGKVvLLMConnector`)
+│   │   ├── langchain.py              # LangChain LCEL Runnable integration
+│   │   ├── llamaindex.py             # LlamaIndex order-invariant Response Synthesizer
+│   │   └── mcp_server.py             # Model Context Protocol (MCP) stdio server (`dag-kv mcp`)
 │   ├── models/
-│   │   ├── base_engine.py            # Model-agnostic DAGKVEngine (Q1 LSE, pyramid repair, batched prefill, speculative)
+│   │   ├── base_engine.py            # Model-agnostic DAGKVEngine (Q1 LSE, pyramid repair, CUDA Graphs, batched prefill)
+│   │   ├── tensor_parallel_engine.py # In-process Megatron Tensor Parallelism (`TensorParallelDAGKVEngine`, TP=2)
 │   │   ├── sharded_engine.py         # Multi-GPU pipeline-sharded ShardedDAGKVEngine with Ping-Pong overlap
 │   │   ├── auto_engine.py            # AutoDAGKVEngine dynamic architecture & multi-GPU router
 │   │   ├── qwen2_dag_patch.py        # Alibaba Qwen-2 / Qwen-2.5 DAG-KV engine
@@ -367,17 +395,20 @@ dag-kv/
 │   │   ├── llama_engine.py           # Meta Llama-2 / Llama-3 / Llama-3.2 DAG-KV engine
 │   │   ├── mistral_engine.py         # Mistral / Mixtral (SWA) DAG-KV engine
 │   │   ├── gemma_engine.py           # Google Gemma-2 (logit softcapping + alternating SWA) DAG-KV engine
-│   │   └── deepseek_engine.py        # DeepSeek-V2 / V3 & MLA-compatible DAG-KV engine
+│   │   └── deepseek_engine.py        # DeepSeek-V2 / V3 & absorbed-latent MLA DAG-KV engine
+│   ├── observability/
+│   │   └── tracing.py                # OpenTelemetry distributed tracing spans with graceful no-op fallback
 │   ├── persistence/
-│   │   ├── disk_cache.py             # Model-namespaced 3-tier NVMe DiskKVCache with LRU quotas & lazy spill
-│   │   └── pinned_cpu_pool.py        # Tier-2 Page-locked (pinned) Host RAM LRU chunk cache & DMA staging
+│   │   ├── disk_cache.py             # Frozen Schema v1 (`1.0`) 4-tier NVMe DiskKVCache with LRU quotas & lazy spill
+│   │   ├── pinned_cpu_pool.py        # Tier-2 Page-locked (pinned) Host RAM LRU chunk cache & DMA staging
+│   │   └── remote_store.py           # Tier-4 Cluster KV Fabric (`DAGKVCacheNodeServer`, HTTP, Redis, S3)
 │   ├── serving/
 │   │   ├── scheduler.py              # Interleaved ContinuousBatchingScheduler, sampling, cancellation & Prometheus
 │   │   └── async_server.py           # Asyncio HTTP/1.1 & SSE server (/v1/chat/completions, /v1/cache/*, /metrics)
 │   ├── worker/
 │   │   ├── universal_pipeline.py     # Universal single/dual device & CPU-offloaded pipeline
 │   │   └── dual_gpu_pipeline.py      # Dedicated Dual-GPU async prefill-decode pipeline
-│   ├── cli.py                        # Command line interface (dag-kv info, serve --sharded --quantization ...)
+│   ├── cli.py                        # CLI (`dag-kv info`, `serve`, `cache-node`, `mcp`, `benchmark`)
 │   └── server.py                     # Threaded OpenAI-compatible HTTP server backed by AutoDAGKVEngine
 ├── examples/                         # 5 runnable recipes, interactive web visualizer & Colab T4 notebook
 ├── docs/                             # MkDocs Material documentation site (deployed via GitHub Pages)
@@ -385,23 +416,25 @@ dag-kv/
 ├── configs/
 │   └── hw_rtx2080ti.yaml             # Turing SM75 tile configs, memory constraints, dual-GPU pipeline
 ├── paper/
-│   ├── dag_kv_paper.pdf              # Compiled 3-page research paper PDF (v0.4.0, publication-grade)
+│   ├── arxiv/                        # Self-contained arXiv LaTeX package (`main.tex`, `references.bib`, `figures/`)
+│   ├── dag_kv_paper.pdf              # Compiled 3-page research paper PDF (v0.6.0, publication-grade)
 │   └── build_paper.py                # Reproducible ReportLab + Matplotlib math PDF compiler
 ├── assets/
 │   ├── dag_kv_demo.gif               # Animated hero demo (Prefix Cache 0% vs DAG-KV 100% + LSE heatmap)
+│   ├── dag_kv_vs_vllm.png            # Live head-to-head RTX 2080 Ti benchmark: vLLM 0.6.6 APC vs. DAG-KV
 │   └── dag_kv_benchmarks.png         # High-resolution benchmark overview chart
 ├── .github/workflows/
 │   ├── ci.yml                        # GitHub Actions Multi-Platform CI workflow
 │   ├── docs.yml                      # Automated MkDocs Material GitHub Pages deployment
 │   └── publish.yml                   # PyPI OIDC Trusted Publisher workflow
 ├── Dockerfile                        # Multi-Arch Production Dockerfile (linux/amd64, linux/arm64)
-├── tests/                            # 91/91 Passing Tests (Kernels, CUDA Graphs, MLA, Sharding, AST, MCP, Serving)
-└── benchmarks/                       # Standardized real-weight evaluation & microbenchmark suite
+├── tests/                            # 104/104 Passing Tests (vLLM Plugin, Triton MLA, TP=2, Cluster Fabric, OTel)
+└── benchmarks/                       # Standardized real-weight evaluation & live vLLM APC head-to-head suite
 ```
 
 ---
 
-## Test Suite (91/91 Tests Passing)
+## Test Suite (104/104 Tests Passing)
 
 Run the entire test suite across hardware backends:
 ```bash
@@ -427,8 +460,9 @@ tests/test_sparse_bridge_e2e.py (1 test) ........... PASSED
 tests/test_triton_sm75.py (9 tests) ................ PASSED
 tests/test_v04_upgrades.py (12 tests) .............. PASSED
 tests/test_v05_ecosystem.py (6 tests) .............. PASSED
+tests/test_v06_production.py (13 tests) ............ PASSED
 
-============================= 91 passed in 34.89s ==============================
+============================= 104 passed in 48.62s =============================
 ```
 
 ---

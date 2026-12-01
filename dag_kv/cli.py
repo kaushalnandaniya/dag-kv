@@ -74,12 +74,22 @@ def cmd_serve(args):
         print(f"Capturing CUDA Graphs for batch sizes {cg_batches} (max_blocks_cap={cg_cap})...")
         engine.enable_cuda_graph_decode(batch_sizes=cg_batches, max_blocks_cap=cg_cap)
 
-    if use_persist:
-        ns = engine.get_model_namespace() if hasattr(engine, "get_model_namespace") else None
+    use_remote = any(getattr(args, k, None) for k in ("remote_cache_url", "redis_url", "s3_bucket"))
+    if use_persist or use_remote:
+        from dag_kv.persistence.remote_store import RedisKVStore, S3KVStore, SharedHTTPKVStore
+        ns = engine.get_model_namespace() if hasattr(engine, "get_model_namespace") else "default"
+        remote_store = None
+        if getattr(args, "remote_cache_url", None):
+            remote_store = SharedHTTPKVStore(base_url=args.remote_cache_url, namespace=ns)
+        elif getattr(args, "redis_url", None):
+            remote_store = RedisKVStore(url=args.redis_url, namespace=ns)
+        elif getattr(args, "s3_bucket", None):
+            remote_store = S3KVStore(bucket=args.s3_bucket, namespace=ns)
         disk_store = DiskKVCache(
             cache_dir=args.cache_dir,
             namespace=ns,
             max_disk_bytes=max_disk_bytes,
+            remote_store=remote_store,
         )
         engine.block_manager.disk_store = disk_store
 
@@ -113,6 +123,25 @@ def cmd_serve(args):
         asyncio.run(_run())
     except KeyboardInterrupt:
         print("\nShutting down server...")
+
+
+def cmd_cache_node(args):
+    """Launches a standalone shared cluster canonical KV cache node daemon."""
+    from dag_kv.persistence.remote_store import DAGKVCacheNodeServer
+
+    max_bytes = int(args.max_disk_gb * (1024 ** 3)) if args.max_disk_gb else None
+    srv = DAGKVCacheNodeServer(
+        host=args.host,
+        port=args.port,
+        cache_dir=args.cache_dir,
+        max_disk_bytes=max_bytes,
+        api_key=args.api_key,
+    )
+    print(f"DAG-KV Cluster Cache Node listening on http://{args.host}:{args.port} (dir={args.cache_dir})")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down cache node...")
 
 
 def cmd_mcp(args):
@@ -166,7 +195,17 @@ def main():
     p_serve.add_argument("--cache-dir", "--disk-cache", dest="cache_dir", type=str, default=None, help="NVMe persistent cache directory")
     p_serve.add_argument("--persist", action="store_true", default=False, help="Enable disk KV persistence")
     p_serve.add_argument("--max-disk-gb", type=float, default=None, help="Maximum NVMe disk cache quota in GiB")
+    p_serve.add_argument("--remote-cache-url", type=str, default=None, help="Cluster cache node URL (e.g. http://cache-node:9100)")
+    p_serve.add_argument("--redis-url", type=str, default=None, help="Redis/Valkey URL for distributed Tier-4 KV fabric")
+    p_serve.add_argument("--s3-bucket", type=str, default=None, help="S3/MinIO bucket for distributed Tier-4 KV fabric")
     p_serve.add_argument("--cuda-graphs", action="store_true", default=False, help="Capture CUDA Graphs for low-latency GPU decode")
+
+    p_node = subparsers.add_parser("cache-node", help="Run shared multi-node cluster KV cache daemon")
+    p_node.add_argument("--host", type=str, default="0.0.0.0")
+    p_node.add_argument("--port", type=int, default=9100)
+    p_node.add_argument("--cache-dir", type=str, default="/tmp/dag_kv_cluster_node")
+    p_node.add_argument("--max-disk-gb", type=float, default=32.0)
+    p_node.add_argument("--api-key", type=str, default=None, help="Optional Bearer token for cluster auth")
 
     p_mcp = subparsers.add_parser("mcp", help="Run Model Context Protocol (MCP) JSON-RPC stdio server")
     p_mcp.add_argument("--model", type=str, default="Qwen/Qwen2.5-3B-Instruct", help="HuggingFace model ID")
@@ -184,6 +223,8 @@ def main():
         cmd_info(args)
     elif args.command == "serve":
         cmd_serve(args)
+    elif args.command == "cache-node":
+        cmd_cache_node(args)
     elif args.command == "mcp":
         cmd_mcp(args)
     else:
