@@ -1,0 +1,340 @@
+\documentclass[11pt,twocolumn]{article}
+
+\usepackage[margin=0.72in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathtools}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{enumitem}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!65!black,
+  citecolor=blue!65!black,
+  urlcolor=blue!65!black,
+  pdftitle={DAG-KV: Position-Decoupled Graph KV Caching via Query-Side Adjoint RoPE and LSE-Bounded Sparse Bridge Repair},
+  pdfauthor={Kaushal Dineshbhai Nandaniya}
+}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+\newtheorem{definition}{Definition}
+
+\newcommand{\Rmat}{\mathcal{R}}
+\newcommand{\inner}[2]{\left\langle #1,\, #2 \right\rangle}
+\newcommand{\norm}[1]{\left\| #1 \right\|_2}
+\newcommand{\lse}{\operatorname{LSE}}
+
+\title{\textbf{DAG-KV: Position-Decoupled Graph KV Caching via Query-Side Adjoint RoPE, Decoupled MLA Latents, and LSE-Bounded Sparse Bridge Repair}}
+
+\author{
+  \textbf{Kaushal Dineshbhai Nandaniya}\\
+  Department of Mathematics and Computing, DA-IICT\\
+  \texttt{https://github.com/kaushalnandaniya/dag-kv}\\
+  \small PyPI: \texttt{pip install dag-kv} \quad | \quad Release v0.6.0
+}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Prefix caching in modern Large Language Model (LLM) serving engines---such as vLLM Automatic Prefix Caching (APC) and SGLang RadixAttention---requires exact left-to-right token identity starting from position index zero.
+In multi-tenant codebase assistants and Retrieval-Augmented Generation (RAG) workflows, prompts are dynamically assembled by composing subsets of cached files or retrieved passages $[C_1, \dots, C_K]$ in permuted orders or editing individual functions near the top of a file.
+Under Rotary Position Embeddings (RoPE), any permutation or mid-file edit invalidates prefix hashes from the first divergence point onward, collapsing cache hit rates to $0\%$ and triggering quadratic $O(N^2)$ prefill recomputation.
+
+We present \textbf{DAG-KV}, a position-decoupled Directed Acyclic Graph (DAG) KV caching system that renders physical Key-Value blocks $100\%$ read-only and shareable across arbitrary chunk permutations, concurrent tenants, and distributed cluster nodes.
+DAG-KV unifies six theoretical and systems contributions:
+(1) \emph{Query-Side RoPE Adjoint Attention} in $\mathrm{SO}(2)^{d/2}$, shifting per-block relative offsets $\Rmat(-\Delta_b)$ onto queries in SRAM registers without mutating HBM;
+(2) \emph{DeepSeek Multi-Head Latent Attention (MLA) Decoupled Adjoint RoPE}, keeping compressed latent tensors $\mathbf{c}_t^{KV}$ completely position-invariant while rotating only the $d_{\mathrm{rope}}$-dimensional query slice in a fused Triton kernel ($152.5\times$ faster than PyTorch at 4K context);
+(3) \emph{Exact Layer-1 $Q_1$ RoPE-Aware Log-Sum-Exp (LSE) Probing} with a Cauchy--Schwarz drift bound and \emph{Submodular Quality-Diversity Pyramid Bridge Repair} ($4.0\% \to 1.5\%$) written to Copy-on-Write shadow blocks;
+(4) \emph{GQA-Grouped Split-KV Triton Kernels, Tiled Batched Adjoint Prefill, K8V4/INT4/FP8 SRAM Quantization, and Static-Shape CUDA Graph Decode};
+(5) \emph{Multi-Language AST-Delta Code Caching} via Python \texttt{ast} and \texttt{tree-sitter}; and
+(6) \emph{Production Distributed Infrastructure}, including zero-fork \texttt{vllm.general\_plugins} connector registration, in-process Megatron Tensor Parallelism, dual-GPU Ping-Pong pipeline sharding, and a 4-tier HBM $\to$ Pinned RAM $\to$ NVMe (Schema v1) $\to$ Cluster KV Fabric (HTTP/Redis/S3) with OpenTelemetry tracing.
+
+Evaluated on real weights across Qwen2.5-3B, Llama-3.2-3B, and dual-GPU Qwen2.5-7B on NVIDIA RTX 2080 Ti (\texttt{sm\_75}), DAG-KV achieves $100\%$ document cache reuse under arbitrary permutations, beats live vLLM 0.6.6 APC head-to-head by \textbf{$1.73\times$} on permuted 2.7K RULER TTFT ($219.4$\,ms vs.\ $380.5$\,ms, $3/3$ EM) and \textbf{$1.55\times$} on live IDE single-function edits ($92.7\%$ AST token reuse), accelerates 8K $B=1$ attention decode by \textbf{$4.16\times$}, cuts B=1 K8V4 decode latency by \textbf{$2.17\times$} via CUDA Graphs ($63.6$\,tok/s), and delivers \textbf{$35.38\times$} faster 128-token suffix prefill.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Long-context LLM workloads are increasingly dominated by \emph{compositional prompts}: AI coding agents (e.g., Cursor, Windsurf, Continue.dev) attach dynamically selected subsets of repository files to every turn, while enterprise RAG pipelines rank and assemble top-$K$ retrieved passages alongside task-specific instructions.
+Across consecutive turns and concurrent users, the underlying documents overlap heavily, yet their \emph{ordering} and \emph{inclusion subsets} vary continuously.
+
+State-of-the-art serving engines accelerate repeated prefixes via block-level prefix trees: vLLM Automatic Prefix Caching (APC) \cite{kwon2023vllm} hashes rolling prefix chains of 16-token KV blocks, while SGLang RadixAttention \cite{zheng2024sglang} maintains a radix tree of token sequences.
+Both share a fundamental structural assumption: \textbf{every cached KV block is cryptographically bound to the exact token sequence that preceded it from position index 0}.
+Consequently, two common operations destroy prefix reuse:
+\begin{enumerate}[leftmargin=1.3em,itemsep=2pt]
+  \item \textbf{Context Reordering:} Reordering cached documents $[C_1, C_2, C_3] \to [C_2, C_1, C_3]$ changes the prefix hash at block 0, collapsing prefix cache hits to $0\%$.
+  \item \textbf{Top-of-File Edits:} Editing a single helper function at line 25 of a 300-line source file invalidates all downstream prefix hashes for lines 26--300, even though $>90\%$ of the file is syntactically untouched.
+\end{enumerate}
+
+Two deep mathematical obstacles prevent naive block-level recombination:
+\begin{itemize}[leftmargin=1.3em,itemsep=2pt]
+  \item \textbf{RoPE Position Entanglement:} Under Rotary Position Embeddings \cite{su2024roformer}, cached key vector $\tilde{\mathbf{k}}_p = \Rmat(p)\mathbf{k}_p$ permanently bakes its absolute position $p$ into HBM. Mutating $\tilde{\mathbf{k}}_p$ in place to shift it to $p + \Delta$ causes race conditions across concurrent tenants sharing that chunk at different offsets; copying and re-rotating keys defeats zero-copy memory sharing.
+  \item \textbf{Missing Cross-Chunk Attention \& Sink Distortion:} Prefilling chunk $C_m$ in isolation imprints pathological attention-sink norms \cite{xiao2024streamingllm} onto its leading tokens and omits causal attention edges from $C_m$ to predecessor chunks $C_1, \dots, C_{m-1}$. Prior fusion methods such as CacheBlend \cite{yao2025cacheblend} recompute a fixed top-$k$ fraction of tokens via dense value-difference heuristics or mutate KV buffers directly, lacking formal layer-1 error bounds, zero-copy multi-tenant read-only guarantees, or support for compressed DeepSeek MLA latents.
+\end{itemize}
+
+\paragraph{Contributions.}
+DAG-KV resolves both obstacles within a unified mathematical and systems framework:
+\begin{enumerate}[leftmargin=1.3em,itemsep=2pt]
+  \item \textbf{Exact Query-Side Adjoint RoPE (Standard GQA/MHA \& DeepSeek MLA):} We prove that shifting a read-only canonical key block by $\Delta_b$ is algebraically identical to applying the adjoint rotation $\Rmat(-\Delta_b)$ to queries inside GPU SRAM registers (Theorem~\ref{thm:adjoint}). We extend this result to DeepSeek-V2/V3 Multi-Head Latent Attention \cite{deepseek2024v2,deepseek2024v3}, proving that compressed latent caches $\mathbf{c}_t^{KV}$ remain strictly position-invariant while only the decoupled $d_{\mathrm{rope}}$ query slice undergoes adjoint rotation (Theorem~\ref{thm:mla}), backed by a fused Triton MLA kernel achieving $152.5\times$ speedup over PyTorch.
+  \item \textbf{Exact Layer-1 LSE Perturbation Bound \& Submodular Pyramid Repair:} Using true rotated Layer-1 queries $Q_1$ captured during canonical prefill, we derive a closed-form Cauchy--Schwarz upper bound on cross-chunk attention output drift (Theorem~\ref{thm:lse}) and pair it with parallel 1D quality-diversity submodular NMS and mid-depth pyramid pruning ($4.0\% \to 1.5\%$) written strictly to Copy-on-Write shadow blocks.
+  \item \textbf{End-to-End Production Serving Stack:} We implement GQA-grouped Split-KV Triton decode kernels, tiled $\text{BLOCK}_M=16$ batched adjoint prefill, fused K8V4/INT4/FP8 quantize-and-scatter kernels, static-shape CUDA Graph decode, multi-language AST-delta caching, in-process Megatron Tensor Parallelism, zero-fork \texttt{vllm.general\_plugins} integration, and a 4-tier HBM/RAM/NVMe/Cluster KV fabric with OpenTelemetry tracing.
+  \item \textbf{Live Head-to-Head Evaluation:} We benchmark DAG-KV directly against real \texttt{vllm 0.6.6.post1} APC on identical RTX 2080 Ti hardware and weights, alongside multi-model evaluations across Qwen2.5-3B, Llama-3.2-3B, and dual-GPU Qwen2.5-7B.
+\end{enumerate}
+
+% ============================================================================
+\section{Mathematical Framework}
+\label{sec:math}
+
+\subsection{Canonical Sink Isolation}
+\label{sec:sink}
+Autoregressive transformers systematically route large attention mass toward the earliest sequence positions $[0, 1, 2, 3]$ (``attention sinks'') \cite{xiao2024streamingllm}. If chunk $C$ of length $L_c$ is prefilled starting at raw index $0$, its leading payload tokens absorb abnormal activation norms that degrade downstream attention when $C$ is later placed at global position $S_m \gg 0$.
+
+DAG-KV therefore prepends a fixed 4-token model-native canonical sink prefix $\mathbf{s} = [s_0, s_1, s_2, s_3]$ during isolated chunk prefill, placing all payload tokens at canonical indices $p_{\mathrm{canon}} \in \{4, 5, \dots, L_c + 3\}$.
+After prefill, the 4 sink KV slots are stripped from the chunk representation and stored once globally in a single shared read-only physical block (logical block $0$ of every assembled prompt). Each payload chunk is indexed by the content-addressable hash $\mathrm{SHA256}(\text{model\_id} \,\|\, \text{token\_ids})$ and paged into immutable physical blocks of size $B \in \{8, 16, 32, 64\}$.
+
+\subsection{Query-Side RoPE Adjoint Identity}
+\label{sec:adjoint}
+Let $\Rmat(p) \in \mathrm{SO}(d)$ be the block-diagonal orthogonal RoPE rotation matrix composed of $d/2$ planar $2\times 2$ rotations with frequencies $\theta_k = \text{base}^{-2k/d}$ (or NTK/YaRN-scaled inverse frequencies $\omega_k$):
+\begin{equation}
+\Rmat(p) = \bigoplus_{k=0}^{d/2-1}
+\begin{pmatrix}
+\cos(p\omega_k) & -\sin(p\omega_k) \\
+\sin(p\omega_k) & \cos(p\omega_k)
+\end{pmatrix}.
+\end{equation}
+Suppose canonical block $b$ contains keys $\tilde{\mathbf{k}}_{\mathrm{canon}} = \Rmat(p_{\mathrm{canon}})\mathbf{k}$ stored immutably in HBM. When a tenant assembles a prompt placing block $b$ at global offset $p_{\mathrm{global}} = p_{\mathrm{canon}} + \Delta_b$ (where $\Delta_b = G_b - p_{\mathrm{canon},0} \in \mathbb{Z}$), the exact attention logit for a query $\tilde{\mathbf{q}}_{\mathrm{global}} = \Rmat(p_q)\mathbf{q}$ satisfies:
+
+\begin{theorem}[Query-Side RoPE Adjoint Identity]
+\label{thm:adjoint}
+For any global query $\tilde{\mathbf{q}}_{\mathrm{global}} = \Rmat(p_q)\mathbf{q} \in \mathbb{R}^d$, canonical key $\tilde{\mathbf{k}}_{\mathrm{canon}} = \Rmat(p_{\mathrm{canon}})\mathbf{k} \in \mathbb{R}^d$, and integer block offset $\Delta_b \in \mathbb{Z}$:
+\begin{equation}
+\label{eq:adjoint}
+\inner{\tilde{\mathbf{q}}_{\mathrm{global}}}{\Rmat(\Delta_b)\,\tilde{\mathbf{k}}_{\mathrm{canon}}}
+\;=\;
+\inner{\Rmat(-\Delta_b)\,\tilde{\mathbf{q}}_{\mathrm{global}}}{\tilde{\mathbf{k}}_{\mathrm{canon}}}.
+\end{equation}
+\end{theorem}
+
+\begin{proof}
+Since $\Rmat : (\mathbb{Z}, +) \to \mathrm{SO}(2)^{d/2} \subset \mathrm{SO}(d)$ is a group homomorphism into orthogonal matrices, $\Rmat(p_{\mathrm{canon}} + \Delta_b) = \Rmat(\Delta_b)\Rmat(p_{\mathrm{canon}})$ and $\Rmat(\Delta_b)^\top = \Rmat(\Delta_b)^{-1} = \Rmat(-\Delta_b)$.
+By Euclidean inner-product associativity,
+\begin{align*}
+\inner{\tilde{\mathbf{q}}_{\mathrm{global}}}{\Rmat(p_{\mathrm{canon}}+\Delta_b)\mathbf{k}}
+&= \tilde{\mathbf{q}}_{\mathrm{global}}^\top \Rmat(\Delta_b)\tilde{\mathbf{k}}_{\mathrm{canon}} \\
+&= \bigl(\Rmat(\Delta_b)^\top \tilde{\mathbf{q}}_{\mathrm{global}}\bigr)^\top \tilde{\mathbf{k}}_{\mathrm{canon}} \\
+&= \inner{\Rmat(-\Delta_b)\tilde{\mathbf{q}}_{\mathrm{global}}}{\tilde{\mathbf{k}}_{\mathrm{canon}}}. \qedhere
+\end{align*}
+\end{proof}
+
+\paragraph{Multi-Tenant Zero-Copy Implication.}
+Because $\Rmat(-\Delta_b)$ is applied strictly to the active query vector in GPU SRAM registers, the underlying physical key blocks $\tilde{\mathbf{k}}_{\mathrm{canon}}$ in HBM remain $100\%$ read-only. Two concurrent tenants can reference the exact same physical block at $\Delta_b^{(1)} = +4096$ and $\Delta_b^{(2)} = +128$ simultaneously with zero duplication and bit-exact positional equivalence to dense prefill. Moreover, all contiguous blocks belonging to the same chunk share an identical $\Delta_b$; caching the previous block's $\Delta_{\mathrm{prev}}$ in a scalar register skips $\cos/\sin$ table loads and query re-rotations across all interior blocks of a chunk.
+
+\subsection{Extension to DeepSeek Multi-Head Latent Attention (MLA)}
+\label{sec:mla}
+DeepSeek-V2 and DeepSeek-V3 \cite{deepseek2024v2,deepseek2024v3} reduce KV cache footprint by compressing keys and values into a low-rank latent vector $\mathbf{c}_t^{KV} \in \mathbb{R}^{d_c}$ ($d_c = 512$) while carrying positional information solely in a decoupled shared key vector $\mathbf{k}_t^{R} = \Rmat_{d_r}(p_t) W^{KR}\mathbf{h}_t \in \mathbb{R}^{d_r}$ ($d_r = 64$).
+In the absorbed-projection inference form, each attention head $h$ absorbs the up-projection matrix $W_h^{UK}$ into its non-positional query $\mathbf{q}_{t,h}^{C,\mathrm{abs}} = (W_h^{UK})^\top \mathbf{q}_{t,h}^{C} \in \mathbb{R}^{d_c}$, while keeping its rotated positional query $\tilde{\mathbf{q}}_{t,h}^{R} = \Rmat_{d_r}(p_q)\mathbf{q}_{t,h}^{R} \in \mathbb{R}^{d_r}$.
+
+\begin{theorem}[Decoupled MLA Adjoint Invariance]
+\label{thm:mla}
+Let canonical block $b$ store immutable compressed latents $\mathbf{c}_j^{KV} \in \mathbb{R}^{d_c}$ and canonical decoupled RoPE keys $\tilde{\mathbf{k}}_j^{R,\mathrm{canon}} = \Rmat_{d_r}(p_{\mathrm{canon},j})\mathbf{k}_j^R \in \mathbb{R}^{d_r}$. Under block displacement $\Delta_b$, the exact MLA attention score is:
+\begin{equation}
+\label{eq:mla_adjoint}
+s_{q,j}^{(h)} = \frac{
+\inner{\mathbf{q}_{q,h}^{C,\mathrm{abs}}}{\mathbf{c}_j^{KV}}
++ \inner{\Rmat_{d_r}(-\Delta_b)\,\tilde{\mathbf{q}}_{q,h}^{R}}{\tilde{\mathbf{k}}_j^{R,\mathrm{canon}}}
+}{\sqrt{d_{\mathrm{nope}} + d_r}}.
+\end{equation}
+\end{theorem}
+
+\begin{proof}
+Because $\mathbf{q}_{q,h}^{C,\mathrm{abs}}$ and $\mathbf{c}_j^{KV}$ carry no positional rotation, their content inner product is invariant under $\Delta_b$. Applying Theorem~\ref{thm:adjoint} directly on the $d_r$-dimensional positional subspace $\mathrm{SO}(2)^{d_r/2}$ yields $\inner{\tilde{\mathbf{q}}_{q,h}^{R}}{\Rmat_{d_r}(\Delta_b)\tilde{\mathbf{k}}_j^{R,\mathrm{canon}}} = \inner{\Rmat_{d_r}(-\Delta_b)\tilde{\mathbf{q}}_{q,h}^{R}}{\tilde{\mathbf{k}}_j^{R,\mathrm{canon}}}$. Summing both orthogonal subspace inner products and normalizing by $\sqrt{d_{\mathrm{nope}} + d_r}$ recovers the exact dense MLA logit without reconstructing full-rank keys or modifying $\mathbf{c}_j^{KV}$.
+\end{proof}
+
+Crucially, Theorem~\ref{thm:mla} requires rotating only $d_r = 64$ channels per block transition (rather than $d_c + d_r = 576$), while sharing a single physical compressed latent pool $\mathbf{c}^{KV}$ as both the content keys and values ($K_{\mathrm{nope}} = V = C^{KV}$).
+
+\subsection{Exact Layer-1 LSE Drift Bound \& Submodular Bridge Repair}
+\label{sec:lse}
+While Theorem~\ref{thm:adjoint} yields exact cross-chunk attention for all newly arriving query tokens (suffix and decode), tokens \emph{inside} a stitched chunk $C_m$ ($m \ge 2$) were prefilled without seeing predecessor chunks $C_1, \dots, C_{m-1}$.
+To identify the minimal subset of ``bridge tokens'' requiring recomputation without running a full dense pass, DAG-KV records the true rotated Layer-1 queries $Q_1$ during canonical prefill via a lightweight forward pre-hook and stores each token's exact local Log-Sum-Exp normalization scalar:
+\begin{equation}
+\ell_i^{\mathrm{local}} = \log \sum_{j \in \mathcal{S}_i^{\mathrm{local}}} \exp\!\left(\frac{\inner{\tilde{\mathbf{q}}_i}{\tilde{\mathbf{k}}_j}}{\sqrt{d}}\right),
+\end{equation}
+where $\mathcal{S}_i^{\mathrm{local}}$ covers the canonical sink and local causal predecessors inside $C_m$. At stitch time, we evaluate the RoPE-aligned cross-chunk LSE over all preceding chunks $C_{<m}$ using relative offset $\Delta_{m,p} = G_m - G_p$:
+\begin{equation}
+\ell_{i \to \mathrm{prior}} = \log \sum_{j \in C_{<m}} \exp\!\left(\frac{\inner{\Rmat(-\Delta_{m,p})\tilde{\mathbf{q}}_i}{\tilde{\mathbf{k}}_j}}{\sqrt{d}}\right).
+\end{equation}
+
+\begin{theorem}[Layer-1 LSE Output Drift Bound]
+\label{thm:lse}
+Let $\mathbf{o}_i^{\mathrm{cached}}$ denote token $i$'s isolated attention output over $\mathcal{S}_i^{\mathrm{local}}$ and $\mathbf{o}_i^{\mathrm{exact}}$ denote its exact attention output over $\mathcal{S}_i^{\mathrm{local}} \cup C_{<m}$. Define the cross-chunk probability mass $\alpha_i \triangleq \sigma(\ell_{i \to \mathrm{prior}} - \ell_i^{\mathrm{local}}) \in (0, 1)$, where $\sigma(x) = (1 + e^{-x})^{-1}$. Then:
+\begin{equation}
+\label{eq:lse_bound}
+\norm{\mathbf{o}_i^{\mathrm{exact}} - \mathbf{o}_i^{\mathrm{cached}}} \;\le\; 2\,\alpha_i \max_{j \in \mathcal{S}_i^{\mathrm{local}} \cup C_{<m}} \norm{\mathbf{v}_j}.
+\end{equation}
+\end{theorem}
+
+\begin{proof}
+Let $Z_{\mathrm{loc}} = e^{\ell_i^{\mathrm{local}}}$ and $Z_{\mathrm{pri}} = e^{\ell_{i \to \mathrm{prior}}}$. Partitioning the exact softmax over $\mathcal{S}_i^{\mathrm{local}}$ and $C_{<m}$ expresses $\mathbf{o}_i^{\mathrm{exact}}$ as a convex combination of $\mathbf{o}_i^{\mathrm{cached}}$ and the prior-only attention output $\mathbf{o}_i^{\mathrm{prior}}$:
+\[
+\mathbf{o}_i^{\mathrm{exact}}
+= \frac{Z_{\mathrm{loc}}}{Z_{\mathrm{loc}} + Z_{\mathrm{pri}}}\,\mathbf{o}_i^{\mathrm{cached}}
++ \frac{Z_{\mathrm{pri}}}{Z_{\mathrm{loc}} + Z_{\mathrm{pri}}}\,\mathbf{o}_i^{\mathrm{prior}}
+= (1 - \alpha_i)\mathbf{o}_i^{\mathrm{cached}} + \alpha_i\mathbf{o}_i^{\mathrm{prior}},
+\]
+since $\frac{Z_{\mathrm{pri}}}{Z_{\mathrm{loc}} + Z_{\mathrm{pri}}} = \frac{1}{1 + e^{\ell_i^{\mathrm{local}} - \ell_{i \to \mathrm{prior}}}} = \sigma(\ell_{i \to \mathrm{prior}} - \ell_i^{\mathrm{local}}) = \alpha_i$.
+Subtracting $\mathbf{o}_i^{\mathrm{cached}}$ and applying the triangle inequality with convexity of $\ell_2$-norm over softmax-weighted values yields
+\[
+\norm{\mathbf{o}_i^{\mathrm{exact}} - \mathbf{o}_i^{\mathrm{cached}}}
+= \alpha_i \norm{\mathbf{o}_i^{\mathrm{prior}} - \mathbf{o}_i^{\mathrm{cached}}}
+\le \alpha_i\left(\norm{\mathbf{o}_i^{\mathrm{prior}}} + \norm{\mathbf{o}_i^{\mathrm{cached}}}\right)
+\le 2\,\alpha_i \max_j \norm{\mathbf{v}_j}. \qedhere
+\]
+\end{proof}
+
+\paragraph{Submodular Quality-Diversity Selection \& Pyramid Pruning.}
+Selecting bridge tokens purely by top-$k$ $\alpha_i$ clusters repairs tightly around adjacent punctuation or line headers. Instead, DAG-KV ranks tokens using a parallel 1D quality-diversity submodular objective via neighborhood non-maximum suppression (radius $r=2$, decay $\lambda = 0.45$) combined with chunk-boundary anchoring, repairing only $4.0\%$ of tokens in early layers and optionally pyramid-pruning to $1.5\%$ at mid-depth. Repaired KV entries are materialized exclusively into request-private \textbf{Copy-on-Write (CoW) shadow blocks} via \texttt{OffsetBlockTable}, preserving immutability of all $96\%\text{--}98.5\%$ untouched canonical blocks.
+
+% ============================================================================
+\section{Systems Architecture}
+\label{sec:arch}
+
+\subsection{Fused Triton Kernels \& Quantization}
+\label{sec:kernels}
+DAG-KV implements a suite of custom Triton kernels \cite{tillet2019triton} across standard attention, batched prefill, sparse bridge repair, KV write-back, and DeepSeek MLA:
+\begin{itemize}[leftmargin=1.3em,itemsep=2pt]
+  \item \textbf{GQA-Grouped \& Split-KV (FlashDecoding) Adjoint Decode:} Groups all $G = H_q / H_{kv}$ query heads sharing a KV head into a single Tensor Core CTA (cutting KV HBM loads by $8\times$ on Qwen2.5-3B) and splits long contexts across $S$ parallel CTAs with online LSE reduction \cite{dao2023flashdecoding}. All physical block offsets use 64-bit integer arithmetic (\texttt{tl.int64}) to support pools exceeding $2$\,GiB without pointer wraparound, and register-cached \texttt{prev\_delta} skips redundant trigonometric lookups across interior blocks.
+  \item \textbf{Fused DeepSeek MLA Adjoint Decode:} Implements Theorem~\ref{thm:mla} directly on absorbed compressed latents ($K_{\mathrm{nope}} = V = C^{KV}$, $d_c = 512$) and shared MQA positional keys ($d_r = 64$), computing both dot products in fused SRAM passes with online softmax.
+  \item \textbf{Tiled Batched Adjoint Prefill ($\text{BLOCK}_M=16$):} Processes multi-token prompt suffixes and speculative draft tokens in a single fused causal kernel, loading each canonical KV block once per 16 query tokens ($16\times$ lower HBM traffic than token-by-token loops), with Ada/Hopper (\texttt{sm\_89+}) native FP8 E4M3 Tensor Core dispatch.
+  \item \textbf{Fused K8V4 / INT4 / FP8 Quantize-and-Scatter:} \texttt{triton\_fused\_kv\_quant\_write} performs symmetric per-token INT8 key quantization and group-32 INT4 value nibble packing in a single kernel launch. \textbf{K8V4} achieves $2.67\times$ raw KV compression ($2.53\times$ including scales) with near-FP16 KL divergence because attention logits remain protected at 8-bit key precision \cite{liu2024kivi}.
+  \item \textbf{Static-Shape CUDA Graph Decode:} Captures the full $L$-layer transformer decode loop into replayable CUDA Graphs over padded static block tables and host-free cached metadata (\texttt{\_INV\_FREQ\_SIG\_CACHE}, \texttt{\_DEVICE\_SM\_COUNT\_CACHE}), eliminating Python/Triton launch overhead during $B=1$ generation.
+  \item \textbf{Cross-Platform Dispatch:} Automatic backend routing across CUDA Triton, Apple Silicon MLX/MPS (\texttt{mlx\_backend.py}), AMD ROCm, and pure PyTorch CPU fallbacks.
+\end{itemize}
+
+\subsection{Multi-Language AST-Delta Caching}
+\label{sec:ast}
+Naively chunking source code by fixed character windows causes every character insertion to shift all subsequent chunk boundaries. DAG-KV's \texttt{ASTDeltaCache} parses source files into top-level syntactic units (functions, classes, impl blocks, methods) using Python's built-in \texttt{ast} module for \texttt{.py} files and \texttt{tree-sitter-language-pack} (with balanced-brace fallback) for TypeScript/JavaScript, Rust, Go, C/C++, and Java. Each syntactic node is hashed independently; editing a single function invalidates and re-prefills \emph{only} that function's KV chunk while preserving $>78\%\text{--}93\%$ of the file's canonical KV blocks in place.
+
+\subsection{Zero-Fork vLLM Plugin \& Distributed Cluster Fabric}
+\label{sec:cluster}
+To integrate cleanly into existing serving infrastructure without maintaining an engine fork, DAG-KV exposes:
+\begin{itemize}[leftmargin=1.3em,itemsep=2pt]
+  \item \textbf{Zero-Fork vLLM General Plugin:} Registered via \texttt{[project.entry-points."vllm.general\_plugins"]}, auto-discovered by \texttt{vllm.plugins.load\_general\_plugins()} upon \texttt{pip install dag-kv}. \texttt{DAGKVvLLMConnector} subclasses vLLM's \texttt{KVConnectorBase} and implements both vLLM v0 (\texttt{send/recv\_kv\_caches\_and\_hidden\_states}) and vLLM v1 (\texttt{get\_num\_new\_matched\_tokens}, \texttt{start\_load\_kv}, \texttt{save\_kv\_layer}) interfaces with bit-exact tensor roundtrip.
+  \item \textbf{4-Tier Cluster KV Fabric \& Schema v1:} Extends local HBM $\to$ \texttt{PinnedCPUPool} $\to$ local NVMe (\texttt{DiskKVCache} with frozen \texttt{SCHEMA\_VERSION = "1.0"} and forward-compatible migration hooks) with a pluggable Tier-4 \texttt{RemoteKVStore} layer supporting \texttt{SharedHTTPKVStore} (paired with a zero-dependency \texttt{dag-kv cache-node} daemon), \texttt{RedisKVStore}, and \texttt{S3KVStore}. When Node A prefills a chunk, Node B fetches its quantized blocks over the cluster fabric with zero recomputation.
+  \item \textbf{Multi-GPU Parallelism \& Observability:} Supports both in-process Megatron-style Tensor Parallelism (\texttt{TensorParallelDAGKVEngine}, sharding Q/K/V/MLP columns and KV pools by $1/\mathrm{TP}$ across GPUs with cross-device all-reduce) \cite{shoeybi2019megatron} and Dual-GPU Ping-Pong Pipeline Sharding (\texttt{ShardedDAGKVEngine}), instrumented with Prometheus \texttt{/metrics} and OpenTelemetry distributed tracing spans (\texttt{dag\_kv.observability}).
+\end{itemize}
+
+% ============================================================================
+\section{Empirical Evaluation}
+\label{sec:eval}
+
+\subsection{Experimental Setup}
+All experiments were executed on a dual-GPU workstation equipped with \textbf{2$\times$ NVIDIA GeForce RTX 2080 Ti} GPUs ($11$\,GB GDDR6 each, Turing \texttt{sm\_75}), PyTorch 2.5.1+cu121, Triton 3.1.0, and live \texttt{vllm 0.6.6.post1}. We evaluate real pretrained weights across \texttt{Qwen/Qwen2.5-3B-Instruct}, \texttt{meta-llama/Llama-3.2-3B-Instruct}, and \texttt{Qwen/Qwen2.5-7B-Instruct} (FP16), as well as absorbed-latent DeepSeek-V3 MLA shapes ($d_c = 512, d_r = 64, H=16, H_{kv}=1$).
+
+\subsection{Head-to-Head vs.\ Real vLLM Automatic Prefix Caching}
+We run \texttt{vllm 0.6.6.post1} (\texttt{enable\_prefix\_caching=True}, FP16, CUDA Graphs enabled, XFormers backend) and DAG-KV (K8V4, \texttt{lse\_hybrid} 4\% repair, CUDA Graphs enabled) in isolated subprocesses on the same RTX 2080 Ti and identical \texttt{Qwen/Qwen2.5-3B-Instruct} weights across three workloads:
+(A) \emph{Same-Order Control}: identical 8-chunk prompt with only a modified tail tag;
+(B) \emph{Permuted RULER Multi-Needle} \cite{hsieh2024ruler} ($\approx 2.7$\,K tokens, 3 permutations of the exact same 8 cached chunks containing two 6-digit passkeys); and
+(C) \emph{Live IDE Single-Function Edit}: editing a single return statement in the first function of the real repository file \texttt{pytorch\_fallbacks.py} ($3{,}078$ tokens).
+
+\begin{table}[t]
+\centering
+\caption{Live head-to-head benchmark on RTX 2080 Ti (\texttt{Qwen2.5-3B-Instruct} FP16): production \texttt{vllm 0.6.6.post1} APC vs.\ DAG-KV (K8V4 + LSE-Hybrid 4\% + CUDA Graphs).}
+\label{tab:vllm_h2h}
+\footnotesize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Workload (2.7K--3.1K ctx)} & \textbf{vLLM APC} & \textbf{DAG-KV} & \textbf{Advantage} \\
+\midrule
+Same-Order Prefix (control) & \textbf{51.6\,ms} & 222.2\,ms & APC hits prefix \\
+Permuted RULER Cache Hit & $0\%$ & \textbf{100\%} & \textbf{$+\mathbf{100}$\,pp} \\
+Permuted RULER TTFT & 380.5\,ms & \textbf{219.4\,ms} & \textbf{1.73$\times$ faster} \\
+Permuted RULER Exact Match & 3/3 & \textbf{3/3} & Parity (K8V4) \\
+Live IDE Edit TTFT & 428.4\,ms & \textbf{276.0\,ms} & \textbf{1.55$\times$ faster} \\
+Live IDE AST Token Reuse & $\sim 3\%$ & \textbf{92.7\%} & \textbf{AST-Delta} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/dag_kv_vs_vllm.png}
+\caption{Head-to-head comparison of live \texttt{vllm 0.6.6.post1} APC vs.\ DAG-KV on RTX 2080 Ti (\texttt{Qwen2.5-3B-Instruct} FP16). When documents are permuted or the top function of a source file is edited, vLLM APC collapses to full recomputation while DAG-KV maintains $100\%$ document hit rate and $92.7\%$ AST token reuse.}
+\label{fig:vllm_h2h}
+\end{figure}
+
+Table~\ref{tab:vllm_h2h} and Figure~\ref{fig:vllm_h2h} expose the exact operational trade-off: when prompt order is strictly static, vLLM's C++ APC achieves $51.6$\,ms TTFT without bridge repair. However, the moment cached passages are reordered, vLLM APC suffers a $7.4\times$ latency cliff ($51.6 \to 380.5$\,ms, $0\%$ document hit), whereas DAG-KV maintains $100\%$ document cache reuse and beats C++ vLLM by \textbf{$1.73\times$} ($219.4$\,ms) with $3/3$ exact match and $17.72$\,ms/tok CUDA-Graph decode. Similarly, editing the top function of \texttt{pytorch\_fallbacks.py} invalidates the entire file under prefix hashing ($428.4$\,ms), while DAG-KV reuses $92.7\%$ of AST tokens and responds in $276.0$\,ms (\textbf{$1.55\times$} faster). Notably, combining APC on exact prefix hits with DAG-KV on permuted or edited contexts yields the Pareto-optimal envelope across both regimes.
+
+\subsection{Kernel, MLA, CUDA Graph \& Multi-GPU Microbenchmarks}
+Table~\ref{tab:micro} summarizes verified kernel and runtime speedups measured on our dual RTX 2080 Ti testbed.
+
+\begin{table}[t]
+\centering
+\caption{Verified kernel, quantization, CUDA Graph, DeepSeek MLA, and multi-GPU benchmarks on dual RTX 2080 Ti (\texttt{sm\_75}).}
+\label{tab:micro}
+\footnotesize
+\begin{tabular}{@{}lccr@{}}
+\toprule
+\textbf{Benchmark} & \textbf{Baseline} & \textbf{DAG-KV} & \textbf{Speedup} \\
+\midrule
+8K $B=1$ Decode (FP16) & 0.930\,ms & \textbf{0.223\,ms} & \textbf{4.16$\times$} \\
+8K $B=1$ Decode (K8V4) & 0.903\,ms & \textbf{0.255\,ms} & \textbf{3.55$\times$} \\
+DeepSeek-V3 MLA (4K, $d_c$=512) & 175.69\,ms & \textbf{1.152\,ms} & \textbf{152.5$\times$} \\
+CUDA Graph Decode (3B, K8V4) & 34.08\,ms & \textbf{15.72\,ms} & \textbf{2.17$\times$} \\
+Suffix Prefill $Q=128$ (Qwen 3B) & 4764.8\,ms & \textbf{134.7\,ms} & \textbf{35.38$\times$} \\
+Suffix Prefill $Q=128$ (Llama 3B) & 3896.2\,ms & \textbf{140.6\,ms} & \textbf{27.71$\times$} \\
+Qwen 7B 4-File Stitch (2$\times$GPU) & 1441.8\,ms & \textbf{309.5\,ms} & \textbf{4.66$\times$} \\
+Dual-GPU Ping-Pong (7B, $B=8$) & 23.1\,tok/s & \textbf{100.4\,tok/s} & \textbf{4.35$\times$} \\
+8K Concurrency Ceiling (11\,GB) & $B=4$ (FP16) & \textbf{$B=12$ (K8V4)} & \textbf{3.0$\times$ $B$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/dag_kv_benchmarks.png}
+\caption{DAG-KV scaling profile on dual NVIDIA RTX 2080 Ti GPUs: stitch latency vs.\ dense prefill, K8V4/INT4 VRAM compression, Ping-Pong pipeline throughput, and AST-delta live edit speedup.}
+\label{fig:overview}
+\end{figure}
+
+Key observations from Table~\ref{tab:micro} and Figure~\ref{fig:overview}:
+\begin{itemize}[leftmargin=1.3em,itemsep=2pt]
+  \item \textbf{DeepSeek-V3 Absorbed MLA:} At 4K context ($d_c = 512, d_r = 64, H=16, H_{kv}=1$), our fused Triton MLA kernel achieves a maximum absolute difference of $1.0\times 10^{-6}$ against the exact PyTorch reference while accelerating decode from $175.69$\,ms to \textbf{$1.152$\,ms ($152.5\times$)}.
+  \item \textbf{CUDA Graph Decode:} On Qwen2.5-3B K8V4 ($B=1$), capturing the 36-layer decode loop into a static CUDA Graph reduces per-token latency from $34.08$\,ms ($29.3$\,tok/s) to \textbf{$15.72$\,ms ($63.6$\,tok/s, $2.17\times$)} with bit-exact parity ($\max|\Delta\text{logit}| = 0.0$).
+  \item \textbf{In-Process Tensor Parallelism (TP=2):} Sharding Qwen2.5-3B across \texttt{cuda:0} and \texttt{cuda:1} halves both model weights and KV heads per GPU while matching single-GPU FP16 logits within $\max|\Delta\text{logit}| = 4.88\times 10^{-4}$ ($100\%$ top-1 token agreement).
+  \item \textbf{Multi-Model Accuracy \& RULER Parity:} On multi-hop permuted RAG, Qwen2.5-3B K8V4 Submodular $4\%$ attains \textbf{$6/6$ ($100\%$) EM} with lower KL divergence ($0.0348$) than $8\%$ greedy FP16 ($0.0406$); Llama-3.2-3B K8V4 matches its dense FP16 oracle ($5/6$ EM). On 2.7K RULER multi-needle against HuggingFace dense prefill, Qwen2.5-3B achieves \textbf{$5.16\times$ TTFT speedup} ($205.6$\,ms vs.\ $1059.9$\,ms, $3/3$ EM).
+\end{itemize}
+
+% ============================================================================
+\section{Discussion and Limitations}
+\label{sec:limitations}
+
+\paragraph{Prefix-Hit Bypass Regime.}
+As Table~\ref{tab:vllm_h2h} demonstrates, when a request shares an exact unpermuted prefix with a recent prompt, skipping bridge repair altogether is strictly faster ($51.6$\,ms vs.\ $222.2$\,ms). Production deployments should therefore run DAG-KV behind a fast prefix-match check (supported natively by our vLLM \texttt{KVConnector} plugin): exact prefix hits bypass repair in $O(1)$, while permutations and mid-file edits dispatch through Adjoint RoPE + LSE bridge repair.
+
+\paragraph{Hardware Scope.}
+All CUDA measurements were performed on dual Turing RTX 2080 Ti (\texttt{sm\_75}) GPUs. While our codebase implements Ada/Hopper (\texttt{sm\_89+}) native FP8 E4M3 Tensor Core prefill and Apple Silicon MLX/MPS backends, end-to-end throughput numbers on H100/B200 and M-series Metal silicon require direct benchmarking on those platforms. Similarly, extreme-context regimes ($64\text{K}\text{--}128\text{K}$ tokens) and multi-node RDMA/InfiniBand fabrics (beyond HTTP/Redis/S3) remain active directions for future scaling.
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+DAG-KV generalizes LLM KV caching from fragile left-to-right prefix trees into a position-decoupled, AST-aware directed acyclic graph over immutable shared memory.
+By uniting Query-Side Adjoint RoPE for both standard GQA/MHA and compressed DeepSeek MLA latents, exact Layer-1 LSE drift bounds with submodular CoW bridge repair, fused K8V4/Triton/CUDA-Graph execution, zero-fork vLLM plugin integration, and a 4-tier cluster KV fabric, DAG-KV eliminates the permutation and mid-file-edit latency cliffs of modern LLM serving while preserving full generation fidelity.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
