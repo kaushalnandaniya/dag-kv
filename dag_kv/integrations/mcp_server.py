@@ -82,7 +82,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 class DAGKVMCPServer:
     """Zero-dependency MCP JSON-RPC 2.0 server wrapping a DAGKVEngine."""
 
-    def __init__(self, engine: Any, server_version: str = "0.5.0"):
+    def __init__(self, engine: Any, server_version: str = "0.6.0"):
         self.engine = engine
         self.server_version = server_version
         self.ast_cache = ASTDeltaCache(auto_invalidate_stale=True)
