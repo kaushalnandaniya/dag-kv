@@ -359,6 +359,9 @@ def _triton_adjoint_paged_attn_gqa_splitkv_kernel(
 
 
 _GLOBAL_COS_SIN_CACHE = {}
+_INV_FREQ_SIG_CACHE = {}
+_DEVICE_BF16_CACHE = {}
+_DEVICE_SM_COUNT_CACHE = {}
 
 
 def get_cos_sin_cache(
@@ -372,11 +375,17 @@ def get_cos_sin_cache(
     """Retrieves or builds cached cos/sin tables for Adjoint RoPE deltas [-max_delta, max_delta].
 
     Supports custom `inv_freq` (Llama-3.1/3.2 smooth scaling, YaRN) and both FP16/BF16 dtypes.
+    Avoids per-call GPU->CPU `.item()` syncs so CUDA Graph capture and eager decode stay sync-free.
     """
     dev = torch.device(device)
     freq_sig = None
     if inv_freq is not None:
-        freq_sig = (float(inv_freq[0].item()), float(inv_freq[-1].item()), int(inv_freq.numel()))
+        # Fast sync-free lookup by (tensor object id, data_ptr, numel, device)
+        fast_k = (id(inv_freq), int(inv_freq.data_ptr()), int(inv_freq.numel()), dev)
+        freq_sig = _INV_FREQ_SIG_CACHE.get(fast_k)
+        if freq_sig is None:
+            freq_sig = (float(inv_freq[0].item()), float(inv_freq[-1].item()), int(inv_freq.numel()))
+            _INV_FREQ_SIG_CACHE[fast_k] = freq_sig
 
     key_typed = (head_dim, float(base), max_delta, dev, dtype, freq_sig)
     if key_typed in _GLOBAL_COS_SIN_CACHE:
@@ -412,20 +421,30 @@ def get_cos_sin_cache(
 
 def _supports_native_bf16(device: torch.device) -> bool:
     """Returns True if CUDA device natively supports PTX .bf16 instructions (Ampere sm_80+)."""
+    dev = torch.device(device)
+    cached = _DEVICE_BF16_CACHE.get(dev)
+    if cached is not None:
+        return cached
     try:
-        return torch.cuda.get_device_capability(device)[0] >= 8
+        res = torch.cuda.get_device_capability(dev)[0] >= 8
     except Exception:
-        return False
+        res = False
+    _DEVICE_BF16_CACHE[dev] = res
+    return res
 
 
 def _choose_num_splits(batch_size: int, num_heads_grid: int, max_blocks: int, device: torch.device) -> int:
     """Heuristically chooses FlashDecoding Split-KV factor based on SM occupancy and block count."""
     if max_blocks < 32:
         return 1
-    try:
-        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-    except Exception:
-        sm_count = 68
+    dev = torch.device(device)
+    sm_count = _DEVICE_SM_COUNT_CACHE.get(dev)
+    if sm_count is None:
+        try:
+            sm_count = torch.cuda.get_device_properties(dev).multi_processor_count
+        except Exception:
+            sm_count = 68
+        _DEVICE_SM_COUNT_CACHE[dev] = sm_count
     active_ctas = batch_size * num_heads_grid
     if active_ctas >= sm_count * 2:
         return 1

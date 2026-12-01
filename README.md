@@ -1,13 +1,26 @@
 # DAG-KV: Universal Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE & LSE-Bounded Sparse Bridge Repair
 
+[![PyPI version](https://img.shields.io/pypi/v/dag-kv?color=blue)](https://pypi.org/project/dag-kv/)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/kaushalnandaniya/dag-kv/blob/main/examples/dag_kv_colab_demo.ipynb)
 [![Hardware: NVIDIA | AMD ROCm | Apple Silicon MPS | CPU](https://img.shields.io/badge/Hardware-NVIDIA%20%7C%20AMD%20ROCm%20%7C%20Apple%20Silicon%20%7C%20CPU-76B900)](https://pytorch.org)
 [![Execution: Triton JIT + PyTorch Native Fallback](https://img.shields.io/badge/Kernels-Triton%20%2B%20PyTorch%20Fallback-orange)](dag_kv/kernels/)
-[![Tests: 85 Tests](https://img.shields.io/badge/Tests-85%20Tests-brightgreen)](tests/)
-[![Release: v0.4.0](https://img.shields.io/badge/Release-v0.4.0-blue)](pyproject.toml)
 [![Paper: PDF](https://img.shields.io/badge/Paper-PDF-red?logo=adobeacrobatreader)](paper/dag_kv_paper.pdf)
 [![CI/CD: Multi-Arch Matrix](https://img.shields.io/badge/CI%2FCD-Ubuntu%20%7C%20macOS-blue?logo=githubactions)](.github/workflows/ci.yml)
 [![Docker: Multi-Arch amd64/arm64](https://img.shields.io/badge/Docker-Multi--Arch%20(amd64%2Farm64)-2496ED?logo=docker)](Dockerfile)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
+
+<p align="center">
+  <img src="assets/dag_kv_demo.gif" alt="DAG-KV vs Standard Prefix Caching Demo" width="92%" />
+</p>
+
+<p align="center">
+  <a href="docs/quickstart.md"><b>Quickstart</b></a> &nbsp;·&nbsp;
+  <a href="examples/"><b>Examples Cookbook</b></a> &nbsp;·&nbsp;
+  <a href="https://colab.research.google.com/github/kaushalnandaniya/dag-kv/blob/main/examples/dag_kv_colab_demo.ipynb"><b>Colab T4 Demo</b></a> &nbsp;·&nbsp;
+  <a href="paper/dag_kv_paper.pdf"><b>Research Paper (PDF)</b></a> &nbsp;·&nbsp;
+  <a href="ROADMAP.md"><b>Roadmap</b></a> &nbsp;·&nbsp;
+  <a href="CONTRIBUTING.md"><b>Contributing</b></a>
+</p>
 
 ---
 
@@ -127,6 +140,7 @@ With 64-bit physical block indexing across all Triton kernels, quantized KV pool
 | **Qwen2.5-3B Multi-Hop Permuted RAG (K8V4 Submod 4%+Pyr)** | KL 0.0406 (8% FP16) | **KL 0.0348** (4% K8V4) | **6/6 (100%) EM \| 2.53x VRAM** |
 | **Llama-3.2-3B Multi-Hop Permuted RAG (K8V4 Submod 4%+Pyr)** | KL 0.3482 (8% FP16) | KL 0.4844 (4% K8V4) | **5/6 EM** (matches Dense Oracle) |
 | **Core `ASTDeltaCache` Live Edit (`block_manager.py`)** | 1,552.9 ms (full) | **339.9 ms** (delta) | **4.57x faster \| 78.8% reuse** |
+| **Qwen2.5-3B `B=1` Decode — CUDA Graph (`K8V4`)** | 34.08 ms/tok (29.3 tok/s) | **15.72 ms/tok (63.6 tok/s)** | **2.17x faster \| 0.000000 max_diff** |
 
 
 
@@ -171,7 +185,7 @@ Rather than greedy top-$k$ selection, DAG-KV maximizes a spatial quality-diversi
 
 ---
 
-## Ecosystem Integrations (Hugging Face & vLLM)
+## Ecosystem Integrations (Hugging Face, vLLM, LangChain, LlamaIndex & MCP)
 
 ### 1. Hugging Face Drop-In Wrapper (`patch_hf_model`)
 Use DAG-KV with standard Hugging Face causal language models (Qwen2/2.5/3, Llama-2/3, Mistral, Gemma-2, DeepSeek) in 3 lines of code:
@@ -218,13 +232,31 @@ seq_blocks = plugin.assemble_sequence_mapping(
 )
 ```
 
+### 3. LangChain, LlamaIndex & MCP Server (Claude Code / Cursor / Cline)
+```python
+# LangChain LCEL Runnable
+from dag_kv import DAGKVLangChainRunnable
+answer = DAGKVLangChainRunnable(engine).invoke({"documents": retrieved_docs, "question": "What DB is used?"})
+
+# LlamaIndex Response Synthesizer (order-invariant across rerankers)
+from dag_kv import DAGKVResponseSynthesizer
+res = DAGKVResponseSynthesizer(engine).synthesize("What DB is used?", reranked_nodes)
+```
+
+```bash
+# Connect any MCP-compatible IDE/coding agent via stdio
+dag-kv mcp --model Qwen/Qwen2.5-3B-Instruct --quantization k8v4
+```
+
+See [`examples/`](examples/) for 5 runnable recipes, a local drag-and-drop visualizer (`examples/interactive_visualizer.py`), and [`deploy/docker-compose.yml`](deploy/docker-compose.yml) for 1-command Prometheus + Grafana observability.
+
 ---
 
 ## CLI & Production Serving
 
-Install the CLI directly via pip:
+Install directly from PyPI:
 ```bash
-pip install -e .
+pip install dag-kv
 ```
 
 ### Inspect Discovered Hardware
@@ -347,29 +379,35 @@ dag-kv/
 │   │   └── dual_gpu_pipeline.py      # Dedicated Dual-GPU async prefill-decode pipeline
 │   ├── cli.py                        # Command line interface (dag-kv info, serve --sharded --quantization ...)
 │   └── server.py                     # Threaded OpenAI-compatible HTTP server backed by AutoDAGKVEngine
+├── examples/                         # 5 runnable recipes, interactive web visualizer & Colab T4 notebook
+├── docs/                             # MkDocs Material documentation site (deployed via GitHub Pages)
+├── deploy/                           # One-command Docker Compose stack (DAG-KV + Prometheus + Grafana)
 ├── configs/
 │   └── hw_rtx2080ti.yaml             # Turing SM75 tile configs, memory constraints, dual-GPU pipeline
 ├── paper/
 │   ├── dag_kv_paper.pdf              # Compiled 3-page research paper PDF (v0.4.0, publication-grade)
 │   └── build_paper.py                # Reproducible ReportLab + Matplotlib math PDF compiler
 ├── assets/
+│   ├── dag_kv_demo.gif               # Animated hero demo (Prefix Cache 0% vs DAG-KV 100% + LSE heatmap)
 │   └── dag_kv_benchmarks.png         # High-resolution benchmark overview chart
 ├── .github/workflows/
-│   └── ci.yml                        # GitHub Actions Multi-Platform CI workflow
+│   ├── ci.yml                        # GitHub Actions Multi-Platform CI workflow
+│   ├── docs.yml                      # Automated MkDocs Material GitHub Pages deployment
+│   └── publish.yml                   # PyPI OIDC Trusted Publisher workflow
 ├── Dockerfile                        # Multi-Arch Production Dockerfile (linux/amd64, linux/arm64)
-├── tests/                            # 85/85 Passing Tests (Kernels, Sharding, AST Delta, 3-Tier NVMe, vLLM, Serving)
+├── tests/                            # 91/91 Passing Tests (Kernels, CUDA Graphs, MLA, Sharding, AST, MCP, Serving)
 └── benchmarks/                       # Standardized real-weight evaluation & microbenchmark suite
 ```
 
 ---
 
-## Test Suite (85/85 Tests Passing)
+## Test Suite (91/91 Tests Passing)
 
 Run the entire test suite across hardware backends:
 ```bash
 pytest -v tests/
 ```
-Output (Dual NVIDIA RTX 2080 Ti, `v0.4.0`):
+Output (Dual NVIDIA RTX 2080 Ti):
 ```text
 tests/test_brutal_stress.py (6 tests) .............. PASSED
 tests/test_continuous_batching.py (2 tests) ........ PASSED
@@ -388,8 +426,9 @@ tests/test_rope_adjoint.py (13 tests) .............. PASSED
 tests/test_sparse_bridge_e2e.py (1 test) ........... PASSED
 tests/test_triton_sm75.py (9 tests) ................ PASSED
 tests/test_v04_upgrades.py (12 tests) .............. PASSED
+tests/test_v05_ecosystem.py (6 tests) .............. PASSED
 
-============================= 85 passed in 34.68s ==============================
+============================= 91 passed in 34.89s ==============================
 ```
 
 ---

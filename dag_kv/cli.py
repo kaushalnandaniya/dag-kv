@@ -68,6 +68,12 @@ def cmd_serve(args):
         sharded=args.sharded,
     )
 
+    if getattr(args, "cuda_graphs", False) and hasattr(engine, "enable_cuda_graph_decode"):
+        cg_batches = tuple(sorted({1, min(4, args.batch_size)}))
+        cg_cap = min(args.max_blocks, 512)
+        print(f"Capturing CUDA Graphs for batch sizes {cg_batches} (max_blocks_cap={cg_cap})...")
+        engine.enable_cuda_graph_decode(batch_sizes=cg_batches, max_blocks_cap=cg_cap)
+
     if use_persist:
         ns = engine.get_model_namespace() if hasattr(engine, "get_model_namespace") else None
         disk_store = DiskKVCache(
@@ -109,6 +115,30 @@ def cmd_serve(args):
         print("\nShutting down server...")
 
 
+def cmd_mcp(args):
+    """Launches the Model Context Protocol (MCP) JSON-RPC stdio server."""
+    import sys
+    from dag_kv import __version__
+    from dag_kv.integrations.mcp_server import DAGKVMCPServer
+    from dag_kv.models import AutoDAGKVEngine
+
+    target_dev = None if args.device == "auto" else args.device
+    print(f"[dag-kv mcp] Loading {args.model} on {args.device} (quant={args.quantization})...", file=sys.stderr, flush=True)
+    engine = AutoDAGKVEngine.from_pretrained(
+        args.model,
+        device=target_dev,
+        quantization=args.quantization,
+        max_num_blocks=args.max_blocks,
+        block_size=args.block_size,
+        bridge_top_k=args.bridge_top_k,
+        bridge_strategy=args.bridge_strategy,
+        sharded=args.sharded,
+    )
+    server = DAGKVMCPServer(engine=engine, server_version=__version__)
+    print("[dag-kv mcp] Ready on stdio.", file=sys.stderr, flush=True)
+    server.serve_stdio()
+
+
 def main():
     parser = argparse.ArgumentParser(prog="dag-kv", description="DAG-KV Position-Decoupled KV Cache Inference Engine")
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
@@ -133,9 +163,20 @@ def main():
     p_serve.add_argument("--continuous-batching", action="store_true", default=True, help="Enable async continuous batching scheduler")
     p_serve.add_argument("--no-continuous-batching", dest="continuous_batching", action="store_false", help="Use synchronous ThreadingHTTPServer")
     p_serve.add_argument("--batch-size", type=int, default=16, help="Max batch size for continuous batching")
-    p_serve.add_argument("--cache-dir", type=str, default=None, help="NVMe persistent cache directory")
+    p_serve.add_argument("--cache-dir", "--disk-cache", dest="cache_dir", type=str, default=None, help="NVMe persistent cache directory")
     p_serve.add_argument("--persist", action="store_true", default=False, help="Enable disk KV persistence")
     p_serve.add_argument("--max-disk-gb", type=float, default=None, help="Maximum NVMe disk cache quota in GiB")
+    p_serve.add_argument("--cuda-graphs", action="store_true", default=False, help="Capture CUDA Graphs for low-latency GPU decode")
+
+    p_mcp = subparsers.add_parser("mcp", help="Run Model Context Protocol (MCP) JSON-RPC stdio server")
+    p_mcp.add_argument("--model", type=str, default="Qwen/Qwen2.5-3B-Instruct", help="HuggingFace model ID")
+    p_mcp.add_argument("--device", type=str, default="auto", help="Compute device")
+    p_mcp.add_argument("--sharded", action="store_true", default=False, help="Enable multi-GPU pipeline sharding")
+    p_mcp.add_argument("--quantization", type=str, default="k8v4", choices=["none", "fp8", "int8", "k8v4", "int4"])
+    p_mcp.add_argument("--max-blocks", type=int, default=2048)
+    p_mcp.add_argument("--block-size", type=int, default=16)
+    p_mcp.add_argument("--bridge-strategy", type=str, default="submodular", choices=["submodular", "greedy", "adaptive"])
+    p_mcp.add_argument("--bridge-top-k", type=float, default=0.04)
 
     args = parser.parse_args()
 
@@ -143,6 +184,8 @@ def main():
         cmd_info(args)
     elif args.command == "serve":
         cmd_serve(args)
+    elif args.command == "mcp":
+        cmd_mcp(args)
     else:
         parser.print_help()
 

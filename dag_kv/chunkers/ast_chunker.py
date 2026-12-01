@@ -160,6 +160,68 @@ class ASTCodeChunker:
             return []
         return self._merge_small_segments(lines)
 
+    @staticmethod
+    def has_treesitter() -> bool:
+        """Returns True if an optional `tree-sitter` language pack is available."""
+        for mod_name in ("tree_sitter_language_pack", "tree_sitter_languages"):
+            try:
+                __import__(mod_name)
+                return True
+            except ImportError:
+                continue
+        return False
+
+    def _try_split_treesitter(self, source: str, lang: str) -> Optional[List[str]]:
+        """Uses optional `tree-sitter` exact AST parsing when installed; returns None otherwise."""
+        get_parser = None
+        for mod_name in ("tree_sitter_language_pack", "tree_sitter_languages"):
+            try:
+                mod = __import__(mod_name)
+                get_parser = getattr(mod, "get_parser", None)
+                if callable(get_parser):
+                    break
+            except ImportError:
+                continue
+        if get_parser is None:
+            return None
+
+        ts_lang_alias = {"csharp": "c_sharp"}.get(lang, lang)
+        try:
+            parser = get_parser(ts_lang_alias)
+            tree = parser.parse(source.encode("utf-8"))
+        except Exception:
+            return None
+
+        lines = source.splitlines(keepends=True)
+        if not lines:
+            return []
+
+        split_lines = {0}
+        target_types = {
+            "function_definition", "function_declaration", "function_item", "method_definition",
+            "method_declaration", "class_definition", "class_declaration", "struct_item",
+            "impl_item", "trait_item", "enum_item", "interface_declaration", "type_declaration",
+            "export_statement", "namespace_definition",
+        }
+        for child in tree.root_node.children:
+            if child.type in target_types:
+                split_lines.add(max(0, child.start_point[0]))
+            for sub in getattr(child, "children", []):
+                if sub.type in target_types:
+                    split_lines.add(max(0, sub.start_point[0]))
+
+        if len(split_lines) <= 1:
+            return None
+
+        ordered = sorted(split_lines)
+        ordered.append(len(lines))
+        raw = [
+            "".join(lines[ordered[i] : ordered[i + 1]])
+            for i in range(len(ordered) - 1)
+            if "".join(lines[ordered[i] : ordered[i + 1]]).strip()
+        ]
+        return self._merge_small_segments(raw)
+
     def chunk_source(
         self,
         filepath: str,
@@ -170,10 +232,14 @@ class ASTCodeChunker:
         lang = self.detect_language(filepath, language=language)
         if lang == "python":
             segs = self._split_python_ast(source)
-        elif lang in _DECL_PATTERNS:
-            segs = self._split_brace_language(source, lang)
         else:
-            segs = self._split_by_lines(source)
+            ts_segs = self._try_split_treesitter(source, lang)
+            if ts_segs is not None:
+                segs = ts_segs
+            elif lang in _DECL_PATTERNS:
+                segs = self._split_brace_language(source, lang)
+            else:
+                segs = self._split_by_lines(source)
 
         if not segs:
             return []

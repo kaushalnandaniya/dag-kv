@@ -140,6 +140,7 @@ class DAGKVEngine(ABC):
         self._chunk_cache: Dict[str, CanonicalChunk] = {}
         self._sink_phys_block: Optional[int] = None
         self._num_sink: int = self.canonicalizer.num_sink_tokens
+        self._cuda_graph_runners: Dict[int, object] = {}
 
     def _on_chunk_evicted(self, chunk_id: str) -> None:
         """Synchronizes engine metadata cache when BlockManager evicts a chunk under LRU."""
@@ -905,62 +906,50 @@ class DAGKVEngine(ABC):
         new_pos = current_pos + 1 + matched
         return accepted, bonus_logits, new_pos
 
-    # --- Batched & Single Decode Execution ---
+    # --- Batched & Single Decode Execution (with Optional CUDA Graph Replay) ---
+
+    def enable_cuda_graph_decode(
+        self,
+        batch_sizes: Tuple[int, ...] = (1,),
+        max_blocks_cap: int = 256,
+        warmup_iters: int = 3,
+    ) -> None:
+        """Captures static-buffer CUDA Graphs for ultra-low-latency decode steps."""
+        from .cuda_graph_runner import CUDAGraphDecodeRunner
+
+        for bs in batch_sizes:
+            self._cuda_graph_runners[int(bs)] = CUDAGraphDecodeRunner(
+                engine=self,
+                batch_size=int(bs),
+                max_blocks_cap=max_blocks_cap,
+                warmup_iters=warmup_iters,
+            )
+
+    def disable_cuda_graph_decode(self) -> None:
+        """Clears captured CUDA Graph runners and reverts to eager decode."""
+        self._cuda_graph_runners.clear()
 
     @torch.inference_mode()
-    def batched_append_and_decode(
+    def _forward_decode_tensors(
         self,
-        tables: List[OffsetBlockTable],
-        token_ids: List[int],
-        current_positions: List[int],
+        inp: torch.Tensor,
+        pos_t: torch.Tensor,
+        phys_t: torch.Tensor,
+        slots_t: torch.Tensor,
+        bt: torch.Tensor,
+        ot: torch.Tensor,
+        bs: torch.Tensor,
+        vl: torch.Tensor,
+        sl: torch.Tensor,
     ) -> torch.Tensor:
-        """Executes a single forward step across B concurrent sequences."""
-        B = len(tables)
-        phys_list, slot_list = [], []
-
-        for i, table in enumerate(tables):
-            if (
-                len(table.blocks) == 0
-                or table.blocks[-1].valid_tokens == self.block_size
-                or not table.blocks[-1].is_cow_shadow
-            ):
-                p = self.block_manager.allocate_block(is_canonical=False)
-                table.append_block(physical_idx=p, delta=0, valid_tokens=1, is_cow_shadow=True)
-                slot_in_blk = 0
-            else:
-                last_blk = table.blocks[-1]
-                p = last_blk.physical_idx
-                slot_in_blk = last_blk.valid_tokens
-                last_blk.valid_tokens += 1
-            phys_list.append(p)
-            slot_list.append(slot_in_blk)
-
-        max_blks = max(len(t.blocks) for t in tables)
-        bt = torch.zeros((B, max_blks), dtype=torch.int32, device=self.device)
-        ot = torch.zeros((B, max_blks), dtype=torch.int32, device=self.device)
-        bs = torch.zeros((B, max_blks), dtype=torch.int32, device=self.device)
-        vl = torch.zeros((B, max_blks), dtype=torch.int32, device=self.device)
-        sl = torch.zeros((B,), dtype=torch.int32, device=self.device)
-
-        for i, t in enumerate(tables):
-            n_b = len(t.blocks)
-            bt[i, :n_b] = t.get_physical_indices(device=self.device)
-            ot[i, :n_b] = t.get_deltas(device=self.device)
-            bs[i, :n_b] = t.get_block_starts(device=self.device)
-            vl[i, :n_b] = t.get_valid_tokens(device=self.device)
-            sl[i] = current_positions[i] + 1
-
-        pos_t = torch.tensor(current_positions, dtype=torch.float32, device=self.device)
+        """Graph-capture-safe tensor-only decode forward pass across all layers."""
+        B = inp.shape[0]
         ang = pos_t.unsqueeze(-1) * self.inv_freq.unsqueeze(0)
         ang = torch.cat([ang, ang], dim=-1)
         scale_r = self.rope_attention_scaling
         cos = (torch.cos(ang) * scale_r).to(self.dtype).view(B, 1, 1, self.head_dim)
         sin = (torch.sin(ang) * scale_r).to(self.dtype).view(B, 1, 1, self.head_dim)
 
-        phys_t = torch.tensor(phys_list, dtype=torch.long, device=self.device)
-        slots_t = torch.tensor(slot_list, dtype=torch.long, device=self.device)
-
-        inp = torch.tensor(token_ids, dtype=torch.long, device=self.device).unsqueeze(1)
         h = self.embed_tokens(inp)
 
         for l_idx, layer in enumerate(self.get_layers()):
@@ -996,8 +985,62 @@ class DAGKVEngine(ABC):
             h = self.apply_attn_output_and_mlp(layer, res, attn_out)
 
         final_norm = self.get_final_norm(h)
-        logits = self.get_lm_head(final_norm).squeeze(1)  # (B, vocab_size)
-        return logits
+        return self.get_lm_head(final_norm).squeeze(1)  # (B, vocab_size)
+
+    @torch.inference_mode()
+    def batched_append_and_decode(
+        self,
+        tables: List[OffsetBlockTable],
+        token_ids: List[int],
+        current_positions: List[int],
+    ) -> torch.Tensor:
+        """Executes a single forward step across B concurrent sequences."""
+        B = len(tables)
+        phys_list, slot_list = [], []
+
+        for i, table in enumerate(tables):
+            if (
+                len(table.blocks) == 0
+                or table.blocks[-1].valid_tokens == self.block_size
+                or not table.blocks[-1].is_cow_shadow
+            ):
+                p = self.block_manager.allocate_block(is_canonical=False)
+                table.append_block(physical_idx=p, delta=0, valid_tokens=1, is_cow_shadow=True)
+                slot_in_blk = 0
+            else:
+                last_blk = table.blocks[-1]
+                p = last_blk.physical_idx
+                slot_in_blk = last_blk.valid_tokens
+                last_blk.valid_tokens += 1
+            phys_list.append(p)
+            slot_list.append(slot_in_blk)
+
+        max_blks = max(len(t.blocks) for t in tables)
+
+        runner = self._cuda_graph_runners.get(B)
+        if runner is not None and max_blks <= runner.max_blocks_cap:
+            return runner.replay(token_ids, current_positions, phys_list, slot_list, tables)
+
+        bt = torch.zeros((B, max_blks), dtype=torch.int32, device=self.device)
+        ot = torch.zeros((B, max_blks), dtype=torch.int32, device=self.device)
+        bs = torch.zeros((B, max_blks), dtype=torch.int32, device=self.device)
+        vl = torch.zeros((B, max_blks), dtype=torch.int32, device=self.device)
+        sl = torch.zeros((B,), dtype=torch.int32, device=self.device)
+
+        for i, t in enumerate(tables):
+            n_b = len(t.blocks)
+            bt[i, :n_b] = t.get_physical_indices(device=self.device)
+            ot[i, :n_b] = t.get_deltas(device=self.device)
+            bs[i, :n_b] = t.get_block_starts(device=self.device)
+            vl[i, :n_b] = t.get_valid_tokens(device=self.device)
+            sl[i] = current_positions[i] + 1
+
+        pos_t = torch.tensor(current_positions, dtype=torch.float32, device=self.device)
+        phys_t = torch.tensor(phys_list, dtype=torch.long, device=self.device)
+        slots_t = torch.tensor(slot_list, dtype=torch.long, device=self.device)
+        inp = torch.tensor(token_ids, dtype=torch.long, device=self.device).unsqueeze(1)
+
+        return self._forward_decode_tensors(inp, pos_t, phys_t, slots_t, bt, ot, bs, vl, sl)
 
     @torch.inference_mode()
     def append_and_decode(
