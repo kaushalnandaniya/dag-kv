@@ -44,10 +44,11 @@ def compute_rope_angles(
     base: float = 10000.0,
     device: Optional[torch.device] = None,
     dtype: torch.dtype = torch.float32,
+    inv_freq: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Computes cos and sin tables for given positions.
 
-    Supports scalar positions or arbitrary-shaped position tensors.
+    Supports scalar positions, arbitrary-shaped position tensors, and custom `inv_freq` (YaRN/Llama3/MLA).
     """
     if isinstance(positions, int):
         positions = torch.tensor([positions], dtype=torch.float32, device=device)
@@ -56,9 +57,11 @@ def compute_rope_angles(
     else:
         positions = positions.to(dtype=torch.float32)
 
-    inv_freq = compute_inv_freq(dim, base=base, device=device)
+    if inv_freq is None:
+        inv_freq = compute_inv_freq(dim, base=base, device=device)
+    else:
+        inv_freq = inv_freq.to(device=positions.device, dtype=torch.float32)
     # Outer product between positions and inv_freq
-    # positions: (..., 1) or (...)
     angles = positions.unsqueeze(-1) * inv_freq.unsqueeze(0)  # (..., dim // 2)
     angles = torch.cat([angles, angles], dim=-1)  # (..., dim)
 
@@ -87,6 +90,7 @@ def apply_adjoint_rope(
     base: float = 10000.0,
     cos: Optional[torch.Tensor] = None,
     sin: Optional[torch.Tensor] = None,
+    inv_freq: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Applies Query-Side Adjoint RoPE R(-Delta) to an already-rotated query vector.
 
@@ -99,7 +103,9 @@ def apply_adjoint_rope(
     head_dim = dim if dim is not None else q_rot.shape[-1]
 
     if cos is None or sin is None:
-        cos, sin = compute_rope_angles(delta, head_dim, base=base, device=q_rot.device, dtype=q_rot.dtype)
+        cos, sin = compute_rope_angles(
+            delta, head_dim, base=base, device=q_rot.device, dtype=q_rot.dtype, inv_freq=inv_freq
+        )
 
     # If cos and sin don't match rank of q_rot, broadcast appropriately
     while cos.dim() < q_rot.dim():
