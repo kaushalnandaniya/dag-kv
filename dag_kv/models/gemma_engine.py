@@ -1,4 +1,12 @@
-"""Gemma & Gemma-2 Architecture Adapter for DAG-KV Engine."""
+"""Gemma & Gemma-2 / Gemma-3 Architecture Adapter for DAG-KV Engine.
+
+Supports:
+- query_pre_attn_scalar custom softmax scaling
+- attn_logit_softcapping (per-attention softcapping inside Triton & PyTorch kernels)
+- final_logit_softcapping on LM head outputs
+- Alternating local sliding-window / global attention layers
+- sqrt(hidden_size) embedding normalization and 4-norm residual blocks
+"""
 
 import math
 from typing import List, Optional, Tuple
@@ -7,10 +15,10 @@ from .base_engine import DAGKVEngine
 
 
 class Gemma2DAGKVEngine(DAGKVEngine):
-    """DAG-KV Engine tailored for Google Gemma & Gemma-2 models."""
+    """DAG-KV Engine tailored for Google Gemma, Gemma-2, and Gemma-3 models."""
 
     def _get_rope_base(self) -> float:
-        return getattr(self.config, "rope_theta", 10000.0) or 10000.0
+        return float(getattr(self.config, "rope_theta", 10000.0) or 10000.0)
 
     def _get_head_dim(self) -> int:
         return getattr(self.config, "head_dim", 256)
@@ -20,6 +28,20 @@ class Gemma2DAGKVEngine(DAGKVEngine):
         if scalar is not None and scalar > 0:
             return float(scalar) ** -0.5
         return 1.0 / math.sqrt(self.head_dim)
+
+    def _get_attn_logit_softcapping(self, layer_idx: int) -> float:
+        cap = getattr(self.config, "attn_logit_softcapping", None)
+        return float(cap) if (cap is not None and cap > 0) else 0.0
+
+    def _get_sliding_window(self, layer_idx: int) -> int:
+        sw = getattr(self.config, "sliding_window", None)
+        if sw is None or sw <= 0:
+            return 0
+        layer_types = getattr(self.config, "layer_types", None)
+        if isinstance(layer_types, (list, tuple)) and layer_idx < len(layer_types):
+            return int(sw) if "sliding" in str(layer_types[layer_idx]).lower() else 0
+        # Gemma-2 default: even layers use local sliding window, odd layers use global attention
+        return int(sw) if (layer_idx % 2 == 0) else 0
 
     def get_lm_head(self, h: torch.Tensor) -> torch.Tensor:
         logits = self.model.lm_head(h)
@@ -51,5 +73,12 @@ class Gemma2DAGKVEngine(DAGKVEngine):
 
     def _get_sink_config(self) -> Tuple[str, Optional[List[int]]]:
         vocab_size = getattr(self.config, "vocab_size", 256000)
+        if hasattr(self.tokenizer, "encode"):
+            try:
+                ids = self.tokenizer.encode("<bos><start_of_turn>user\n", add_special_tokens=False)
+                if len(ids) >= 4:
+                    return "<bos><start_of_turn>user\n", ids[:4]
+            except Exception:
+                pass
         sink_ids = [min(i, vocab_size - 1) for i in range(4)]
         return "<start_of_turn>user\n", sink_ids

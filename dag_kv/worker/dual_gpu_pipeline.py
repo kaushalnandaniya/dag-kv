@@ -18,7 +18,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from dag_kv.core.sink_canonicalizer import CanonicalChunk, SinkCanonicalizer
-from dag_kv.models.qwen2_dag_patch import Qwen2DAGKVEngine
+from dag_kv.models.auto_engine import AutoDAGKVEngine
 
 
 class AsyncCanonicalChunkPrefiller:
@@ -187,6 +187,19 @@ class AsyncCanonicalChunkPrefiller:
         """Submits an asynchronous prefill job to GPU 1's background thread."""
         return self.executor.submit(self.prefill_chunk, text_or_tokens, metadata)
 
+    def close(self) -> None:
+        """Shuts down the background worker thread and drops cached chunk references."""
+        self._chunk_cache.clear()
+        if getattr(self, "executor", None) is not None:
+            self.executor.shutdown(wait=False)
+            self.executor = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
 
 class DualGPUPipeline:
     """Coordinates Async GPU 1 Prefilling with GPU 0 Stitched DAG Inference."""
@@ -209,8 +222,8 @@ class DualGPUPipeline:
 
         print(f"Initializing DAG-KV Pipeline: Inference on {inference_device}, Prefill on {prefill_device}")
 
-        # 1. Initialize GPU 0 Stitched Inference Engine
-        self.engine = Qwen2DAGKVEngine.from_pretrained(
+        # 1. Initialize GPU 0 Stitched Inference Engine (architecture-agnostic via AutoDAGKVEngine)
+        self.engine = AutoDAGKVEngine.from_pretrained(
             model_name_or_path=model_name_or_path,
             device=inference_device,
             max_num_blocks=max_num_blocks,
@@ -218,7 +231,7 @@ class DualGPUPipeline:
         )
 
         # Seed GPU 0's 4-token Canonical Sink Block at physical block 0 once at startup
-        self._seed_engine_sink_block()
+        self.engine._ensure_sink_block_initialized()
 
         # 2. Initialize GPU 1 Disaggregated Prefill Worker
         if self.is_dual_gpu:
@@ -238,11 +251,13 @@ class DualGPUPipeline:
             _ = self.engine.prefill_canonical_chunk(dummy_ids)
 
     def register_transferred_chunk(self, chunk: CanonicalChunk) -> CanonicalChunk:
-        """Registers a GPU 1 prefilled chunk into GPU 0's BlockManager."""
+        """Registers a GPU 1 prefilled chunk into GPU 0's BlockManager without VRAM duplication."""
+        self.engine._ensure_sink_block_initialized()
         if chunk.chunk_id not in self.engine._chunk_cache:
             self.engine.block_manager.register_canonical_chunk(chunk)
+            chunk.release_full_kv(self.engine.block_manager)
             self.engine._chunk_cache[chunk.chunk_id] = chunk
-        return chunk
+        return self.engine._chunk_cache[chunk.chunk_id]
 
     def prefill_chunk(
         self,
