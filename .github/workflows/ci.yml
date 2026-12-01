@@ -57,4 +57,5 @@ jobs:
             tests/test_fused_int4.py \
             tests/test_model_generalization.py \
             tests/test_disk_persistence.py \
-            tests/test_continuous_batching.py
+            tests/test_continuous_batching.py \
+            tests/test_v04_upgrades.py
