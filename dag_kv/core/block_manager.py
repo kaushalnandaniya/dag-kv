@@ -5,14 +5,14 @@ Manages physical KV cache memory across hardware platforms:
 2. Content-addressable SHA256 storage for canonical chunks.
 3. Logical-to-Physical OffsetBlockTable mapping with per-block RoPE Delta.
 4. Copy-on-Write (CoW) Shadow Blocks for request-private Bridge Token updates.
-5. Dynamic Block Sizes (8, 16, 32, 64) and Runtime Quantization (FP16, INT8, INT4).
-6. Pinned Host Memory for CPU-Offloaded KV Pooling.
+5. Dynamic Block Sizes (8, 16, 32, 64) and Runtime Quantization (FP16/BF16, FP8, INT8, K8V4, INT4).
+6. Pinned Host Memory for CPU-Offloaded KV Pooling and LRU Eviction Callbacks.
 """
 
 from collections import OrderedDict
 from dataclasses import dataclass
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 import torch
 
 from .quantizer import KVQuantizer
@@ -146,7 +146,14 @@ class BlockManager:
             else:
                 self.dtype = torch.float32
 
-        if self.quantization == "int8":
+        if self.quantization == "fp8":
+            fp8_dt = getattr(torch, "float8_e4m3fn", None)
+            if fp8_dt is not None:
+                self.storage_dtype, k_dt, v_dt, k_d, v_d, ks_d, vs_d = fp8_dt, fp8_dt, fp8_dt, head_dim, head_dim, 1, 1
+            else:
+                self.quantization = "int8"
+                self.storage_dtype, k_dt, v_dt, k_d, v_d, ks_d, vs_d = torch.int8, torch.int8, torch.int8, head_dim, head_dim, 1, 1
+        elif self.quantization == "int8":
             self.storage_dtype, k_dt, v_dt, k_d, v_d, ks_d, vs_d = torch.int8, torch.int8, torch.int8, head_dim, head_dim, 1, 1
         elif self.quantization == "k8v4":
             self.storage_dtype, k_dt, v_dt, k_d, v_d = torch.int8, torch.int8, torch.uint8, head_dim, head_dim // 2
@@ -157,6 +164,7 @@ class BlockManager:
             vs_d = KVQuantizer.num_int4_groups(head_dim, group_size=KVQuantizer.INT4_V_GROUP_SIZE)
         else:
             self.storage_dtype, k_dt, v_dt, k_d, v_d, ks_d, vs_d = self.dtype, self.dtype, self.dtype, head_dim, head_dim, 0, 0
+
         k_sh = (max_num_blocks, num_layers, num_kv_heads, block_size, k_d)
         v_sh = (max_num_blocks, num_layers, num_kv_heads, block_size, v_d)
         if self.device.type == "cpu" and self.pin_memory and torch.cuda.is_available():
@@ -165,10 +173,15 @@ class BlockManager:
         else:
             self.k_pool = torch.zeros(k_sh, dtype=k_dt, device=self.device)
             self.v_pool = torch.zeros(v_sh, dtype=v_dt, device=self.device)
-        if self.quantization in ("int8", "k8v4", "int4"):
-            sdt = torch.float32 if self.device.type == "cpu" else torch.float16
-            self.k_scale_pool = torch.ones((max_num_blocks, num_layers, num_kv_heads, block_size, ks_d), dtype=sdt, device=self.device)
-            self.v_scale_pool = torch.ones((max_num_blocks, num_layers, num_kv_heads, block_size, vs_d), dtype=sdt, device=self.device)
+
+        if self.quantization in ("fp8", "int8", "k8v4", "int4"):
+            sdt = torch.float32 if self.device.type == "cpu" else (torch.bfloat16 if self.dtype == torch.bfloat16 else torch.float16)
+            if self.device.type == "cpu" and self.pin_memory and torch.cuda.is_available():
+                self.k_scale_pool = torch.ones((max_num_blocks, num_layers, num_kv_heads, block_size, ks_d), dtype=sdt, device="cpu").pin_memory()
+                self.v_scale_pool = torch.ones((max_num_blocks, num_layers, num_kv_heads, block_size, vs_d), dtype=sdt, device="cpu").pin_memory()
+            else:
+                self.k_scale_pool = torch.ones((max_num_blocks, num_layers, num_kv_heads, block_size, ks_d), dtype=sdt, device=self.device)
+                self.v_scale_pool = torch.ones((max_num_blocks, num_layers, num_kv_heads, block_size, vs_d), dtype=sdt, device=self.device)
         else:
             self.k_scale_pool = None
             self.v_scale_pool = None
@@ -184,6 +197,11 @@ class BlockManager:
         self.canonical_lengths: Dict[str, int] = {}
         self.canonical_lru: OrderedDict[str, float] = OrderedDict()
         self.evictions: int = 0
+        self._eviction_callbacks: List[Callable[[str], None]] = []
+
+    def register_eviction_callback(self, callback: Callable[[str], None]) -> None:
+        """Registers a callback invoked with `chunk_id` whenever a canonical chunk is evicted."""
+        self._eviction_callbacks.append(callback)
 
     def touch(self, chunk_id: str):
         """Refreshes a chunk's position in the LRU eviction queue."""
@@ -204,6 +222,7 @@ class BlockManager:
         if not self.is_chunk_evictable(chunk_id):
             return False
 
+        # Spill to disk BEFORE freeing physical blocks so disk_store can read pool data
         if self.disk_store is not None and hasattr(self.disk_store, "on_evict"):
             try:
                 self.disk_store.on_evict(self, chunk_id)
@@ -217,7 +236,17 @@ class BlockManager:
         self.canonical_lengths.pop(chunk_id, None)
         self.canonical_lru.pop(chunk_id, None)
         self.evictions += 1
+
+        for cb in self._eviction_callbacks:
+            try:
+                cb(chunk_id)
+            except Exception:
+                pass
         return True
+
+    def invalidate_chunk(self, chunk_id: str) -> bool:
+        """Explicitly evicts an unreferenced chunk (e.g., after an IDE file edit)."""
+        return self.evict_chunk(chunk_id)
 
     def evict_lru(self, protected_chunks: Optional[Set[str]] = None) -> bool:
         """Evicts the coldest unreferenced canonical chunk."""
@@ -267,6 +296,125 @@ class BlockManager:
             meta.chunk_id = None
             self.free_blocks.append(block_id)
 
+    def _quantize_kv(
+        self, k_tensor: torch.Tensor, v_tensor: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if self.quantization == "fp8":
+            kq, ks = KVQuantizer.quantize_fp8(k_tensor, dim=-1)
+            vq, vs = KVQuantizer.quantize_fp8(v_tensor, dim=-1)
+            return kq, vq, ks, vs
+        elif self.quantization == "int8":
+            kq, ks = KVQuantizer.quantize_int8(k_tensor, dim=-1)
+            vq, vs = KVQuantizer.quantize_int8(v_tensor, dim=-1)
+            return kq, vq, ks, vs
+        elif self.quantization == "k8v4":
+            kq, ks = KVQuantizer.quantize_int8(k_tensor, dim=-1)
+            vq, vs = KVQuantizer.quantize_int4(v_tensor, dim=-1, group_size=KVQuantizer.INT4_V_GROUP_SIZE)
+            return kq, vq, ks, vs
+        elif self.quantization == "int4":
+            kq, ks = KVQuantizer.quantize_int4(k_tensor, dim=-1, group_size=KVQuantizer.INT4_K_GROUP_SIZE)
+            vq, vs = KVQuantizer.quantize_int4(v_tensor, dim=-1, group_size=KVQuantizer.INT4_V_GROUP_SIZE)
+            return kq, vq, ks, vs
+        return k_tensor, v_tensor, None, None
+
+    def _dequantize_k(self, k_stored: torch.Tensor, k_scale: Optional[torch.Tensor], out_dtype: torch.dtype) -> torch.Tensor:
+        if self.quantization == "int4":
+            return KVQuantizer.dequantize_int4(k_stored, k_scale, out_dtype=out_dtype)
+        elif self.quantization in ("int8", "k8v4"):
+            return KVQuantizer.dequantize_int8(k_stored, k_scale, out_dtype=out_dtype)
+        elif self.quantization == "fp8":
+            return KVQuantizer.dequantize_fp8(k_stored, k_scale, out_dtype=out_dtype)
+        return k_stored.to(out_dtype)
+
+    def _dequantize_v(self, v_stored: torch.Tensor, v_scale: Optional[torch.Tensor], out_dtype: torch.dtype) -> torch.Tensor:
+        if self.quantization in ("k8v4", "int4"):
+            return KVQuantizer.dequantize_int4(v_stored, v_scale, out_dtype=out_dtype)
+        elif self.quantization == "int8":
+            return KVQuantizer.dequantize_int8(v_stored, v_scale, out_dtype=out_dtype)
+        elif self.quantization == "fp8":
+            return KVQuantizer.dequantize_fp8(v_stored, v_scale, out_dtype=out_dtype)
+        return v_stored.to(out_dtype)
+
+    def reconstruct_chunk_layer_k(
+        self,
+        chunk_id: str,
+        layer_idx: int,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Optional[torch.Tensor]:
+        """Reconstructs a single layer's canonical K tensor (num_kv_heads, L_c, head_dim) from the pool."""
+        if chunk_id not in self.canonical_registry:
+            return None
+        phys_ids = self.canonical_registry[chunk_id]
+        length = self.canonical_lengths[chunk_id]
+        target_dev = torch.device(device) if device is not None else self.device
+        target_dt = dtype or self.dtype
+
+        parts = []
+        remaining = length
+        for pid in phys_ids:
+            take = min(remaining, self.block_size)
+            k_blk = self.k_pool[pid, layer_idx, :, :take, :]
+            ks_blk = self.k_scale_pool[pid, layer_idx, :, :take, :] if self.k_scale_pool is not None else None
+            parts.append(self._dequantize_k(k_blk, ks_blk, target_dt))
+            remaining -= take
+        return torch.cat(parts, dim=1).to(target_dev, dtype=target_dt)
+
+    def reconstruct_chunk_kv(
+        self,
+        chunk_id: str,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """Reconstructs full (num_layers, num_kv_heads, L_c, head_dim) K and V tensors from physical blocks."""
+        if chunk_id not in self.canonical_registry:
+            return None
+        phys_ids = self.canonical_registry[chunk_id]
+        length = self.canonical_lengths[chunk_id]
+        target_dev = torch.device(device) if device is not None else self.device
+        target_dt = dtype or self.dtype
+
+        k_parts, v_parts = [], []
+        remaining = length
+        for pid in phys_ids:
+            take = min(remaining, self.block_size)
+            k_blk = self.k_pool[pid, :, :, :take, :]
+            v_blk = self.v_pool[pid, :, :, :take, :]
+            ks_blk = self.k_scale_pool[pid, :, :, :take, :] if self.k_scale_pool is not None else None
+            vs_blk = self.v_scale_pool[pid, :, :, :take, :] if self.v_scale_pool is not None else None
+            k_parts.append(self._dequantize_k(k_blk, ks_blk, target_dt))
+            v_parts.append(self._dequantize_v(v_blk, vs_blk, target_dt))
+            remaining -= take
+        return (
+            torch.cat(k_parts, dim=2).to(target_dev, dtype=target_dt),
+            torch.cat(v_parts, dim=2).to(target_dev, dtype=target_dt),
+        )
+
+    def extract_chunk_quantized_tensors(self, chunk_id: str) -> Optional[Dict[str, torch.Tensor]]:
+        """Extracts raw (possibly quantized) packed blocks + scales for fast NVMe spilling."""
+        if chunk_id not in self.canonical_registry:
+            return None
+        phys_ids = self.canonical_registry[chunk_id]
+        length = self.canonical_lengths[chunk_id]
+        k_parts, v_parts, ks_parts, vs_parts = [], [], [], []
+        remaining = length
+        for pid in phys_ids:
+            take = min(remaining, self.block_size)
+            k_parts.append(self.k_pool[pid, :, :, :take, :].detach().cpu())
+            v_parts.append(self.v_pool[pid, :, :, :take, :].detach().cpu())
+            if self.k_scale_pool is not None:
+                ks_parts.append(self.k_scale_pool[pid, :, :, :take, :].detach().cpu())
+                vs_parts.append(self.v_scale_pool[pid, :, :, :take, :].detach().cpu())
+            remaining -= take
+        out: Dict[str, torch.Tensor] = {
+            "k_stored": torch.cat(k_parts, dim=2).contiguous(),
+            "v_stored": torch.cat(v_parts, dim=2).contiguous(),
+        }
+        if ks_parts:
+            out["k_scales"] = torch.cat(ks_parts, dim=2).contiguous()
+            out["v_scales"] = torch.cat(vs_parts, dim=2).contiguous()
+        return out
+
     def register_canonical_chunk(self, chunk: CanonicalChunk) -> List[int]:
         """Loads a CanonicalChunk into read-only physical pool blocks.
 
@@ -283,24 +431,21 @@ class BlockManager:
         num_blocks = (length + self.block_size - 1) // self.block_size
         allocated_blocks: List[int] = []
 
-        k_cache = chunk.k_cache.to(self.device, dtype=self.dtype)
-        v_cache = chunk.v_cache.to(self.device, dtype=self.dtype)
-
-        # Handle INT8 / INT4 quantization during chunk registration
-        if self.quantization == "int8":
-            k_storage, k_scale = KVQuantizer.quantize_int8(k_cache, dim=-1)
-            v_storage, v_scale = KVQuantizer.quantize_int8(v_cache, dim=-1)
-        elif self.quantization == "k8v4":
-            k_storage, k_scale = KVQuantizer.quantize_int8(k_cache, dim=-1)
-            v_storage, v_scale = KVQuantizer.quantize_int4(v_cache, dim=-1, group_size=KVQuantizer.INT4_V_GROUP_SIZE)
-        elif self.quantization == "int4":
-            k_storage, k_scale = KVQuantizer.quantize_int4(k_cache, dim=-1, group_size=KVQuantizer.INT4_K_GROUP_SIZE)
-            v_storage, v_scale = KVQuantizer.quantize_int4(v_cache, dim=-1, group_size=KVQuantizer.INT4_V_GROUP_SIZE)
+        # Fast path: if chunk carries pre-quantized tensors matching our quantization mode
+        preq = chunk.metadata.get("_prequantized") if isinstance(chunk.metadata, dict) else None
+        if preq is not None and preq.get("quantization") == self.quantization:
+            k_storage = preq["k_stored"].to(self.device)
+            v_storage = preq["v_stored"].to(self.device)
+            k_scale = preq.get("k_scales").to(self.device) if preq.get("k_scales") is not None else None
+            v_scale = preq.get("v_scales").to(self.device) if preq.get("v_scales") is not None else None
         else:
-            k_storage = k_cache
-            v_storage = v_cache
-            k_scale = None
-            v_scale = None
+            raw_k = chunk.k_cache
+            raw_v = chunk.v_cache
+            if raw_k is None or raw_v is None:
+                raise ValueError(f"Cannot register chunk {chunk.chunk_id}: no KV tensors available")
+            k_cache = raw_k.to(self.device, dtype=self.dtype)
+            v_cache = raw_v.to(self.device, dtype=self.dtype)
+            k_storage, v_storage, k_scale, v_scale = self._quantize_kv(k_cache, v_cache)
 
         for b_idx in range(num_blocks):
             start = b_idx * self.block_size
@@ -310,14 +455,12 @@ class BlockManager:
             phys_id = self.allocate_block(is_canonical=True, chunk_id=chunk.chunk_id)
             allocated_blocks.append(phys_id)
 
-            # Copy slice into physical block pool:
-            # k_cache is (num_layers, num_kv_heads, L_c, head_dim)
             self.k_pool[phys_id, :, :, :block_len, :] = k_storage[:, :, start:end, :]
             self.v_pool[phys_id, :, :, :block_len, :] = v_storage[:, :, start:end, :]
 
-            if self.quantization in ("int8", "k8v4", "int4") and k_scale is not None and v_scale is not None:
-                self.k_scale_pool[phys_id, :, :, :block_len, :] = k_scale[:, :, start:end, :]
-                self.v_scale_pool[phys_id, :, :, :block_len, :] = v_scale[:, :, start:end, :]
+            if self.k_scale_pool is not None and k_scale is not None and v_scale is not None:
+                self.k_scale_pool[phys_id, :, :, :block_len, :] = k_scale[:, :, start:end, :].to(self.k_scale_pool.dtype)
+                self.v_scale_pool[phys_id, :, :, :block_len, :] = v_scale[:, :, start:end, :].to(self.v_scale_pool.dtype)
 
         self.canonical_registry[chunk.chunk_id] = allocated_blocks
         self.canonical_lengths[chunk.chunk_id] = length
@@ -328,17 +471,18 @@ class BlockManager:
         self,
         seq_id: str,
         chunk_sequence: List[Tuple[CanonicalChunk, int]],  # List of (chunk, global_start_pos)
+        sink_offset: int = 4,
     ) -> OffsetBlockTable:
         """Constructs an OffsetBlockTable for a stitched sequence of chunks.
 
         For each chunk c starting at global position G_c:
-        Its tokens sit at canonical positions p in [4, ..., L_c + 3].
-        Therefore, delta = G_c - 4.
+        Its tokens sit at canonical positions p in [sink_offset, ..., L_c + sink_offset - 1].
+        Therefore, delta = G_c - sink_offset.
         """
         table = OffsetBlockTable(seq_id=seq_id, block_size=self.block_size)
 
         for chunk, global_start in chunk_sequence:
-            delta = global_start - 4  # Canonical sink offset
+            delta = global_start - sink_offset
             phys_blocks = self.register_canonical_chunk(chunk)
             self.touch(chunk.chunk_id)
 
@@ -364,25 +508,20 @@ class BlockManager:
         log_block = table.blocks[logical_idx]
         old_phys_id = log_block.physical_idx
 
-        # If already a private shadow block, return directly
         if log_block.is_cow_shadow:
             return old_phys_id
 
-        # Allocate new shadow block
         new_phys_id = self.allocate_block(is_canonical=False, chunk_id=None)
 
-        # Copy existing contents from canonical block to shadow block
         self.k_pool[new_phys_id].copy_(self.k_pool[old_phys_id])
         self.v_pool[new_phys_id].copy_(self.v_pool[old_phys_id])
 
-        if self.quantization in ("int8", "k8v4", "int4") and self.k_scale_pool is not None:
+        if self.k_scale_pool is not None and self.v_scale_pool is not None:
             self.k_scale_pool[new_phys_id].copy_(self.k_scale_pool[old_phys_id])
             self.v_scale_pool[new_phys_id].copy_(self.v_scale_pool[old_phys_id])
 
-        # Release refcount on old canonical block
         self.free_block(old_phys_id)
 
-        # Update table entry
         log_block.physical_idx = new_phys_id
         log_block.is_cow_shadow = True
         return new_phys_id

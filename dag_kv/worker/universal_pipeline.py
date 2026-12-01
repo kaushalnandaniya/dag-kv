@@ -15,7 +15,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, P
 from dag_kv.core.sink_canonicalizer import CanonicalChunk, SinkCanonicalizer
 from dag_kv.devices.device_manager import get_device_manager
 from dag_kv.devices.shard_config import ShardConfig, TopologyMode
-from dag_kv.models.qwen2_dag_patch import Qwen2DAGKVEngine
+from dag_kv.models.auto_engine import AutoDAGKVEngine
 
 
 class UniversalPipeline:
@@ -63,11 +63,12 @@ class UniversalPipeline:
             )
             self.target_model.eval()
 
-            self.engine = Qwen2DAGKVEngine(
+            self.engine = AutoDAGKVEngine.from_model(
                 model=self.target_model,
                 tokenizer=self.tokenizer,
                 shard_config=self.shard_config,
             )
+            self.engine._ensure_sink_block_initialized()
         else:
             # Single-device, CPU, or CPU-offload
             device_map = None if self.target_device.type == "cpu" else self.target_device
@@ -81,7 +82,7 @@ class UniversalPipeline:
             self.target_model.eval()
 
             self.prefill_model = self.target_model
-            self.engine = Qwen2DAGKVEngine(
+            self.engine = AutoDAGKVEngine.from_model(
                 model=self.target_model,
                 tokenizer=self.tokenizer,
                 shard_config=self.shard_config,
@@ -214,7 +215,10 @@ class UniversalPipeline:
             chunk_token_ids=target_tokens,
             metadata=metadata,
         )
+        self.engine._ensure_sink_block_initialized()
         self.engine.block_manager.register_canonical_chunk(chunk)
+        chunk.release_full_kv(self.engine.block_manager)
+        self.engine._chunk_cache[chunk_hash] = chunk
         self._chunk_cache[chunk_hash] = chunk
         return chunk
 

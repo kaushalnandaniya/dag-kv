@@ -1,19 +1,19 @@
 """DAG-KV OpenAI-Compatible Serving Endpoints (/v1/chat/completions).
 
-Exposes continuous batching asyncio scheduler and legacy ThreadingHTTPServer
-endpoints so IDE assistants (Cursor, Continue.dev) and multi-agent pipelines
-can query shared repository contexts in any file order with 100% canonical KV cache reuse.
+Cleanly decoupled from `benchmarks/` — delegates to `AutoDAGKVEngine`,
+`ContinuousBatchingScheduler`, and `AsyncServer`, while retaining backward-compatible
+`DAGKVService` and `create_http_server` helpers for synchronous callers.
 """
 
-import hashlib
 import json
-import re
+import threading
 import time
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple
 import uuid
 import torch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from dag_kv.models import AutoDAGKVEngine
 from dag_kv.serving.async_server import AsyncServer
 from dag_kv.serving.scheduler import ContinuousBatchingScheduler, parse_files_and_query
 
@@ -26,105 +26,114 @@ class DAGKVService:
         model_name: str = "Qwen/Qwen2.5-7B-Instruct",
         max_num_blocks: int = 768,
         engine: Optional[object] = None,
+        sharded: bool = False,
+        quantization: str = "none",
+        block_size: int = 16,
     ):
         if engine is not None:
             self.engine = engine
         else:
-            try:
-                from dag_kv.models import AutoDAGKVEngine
-                self.engine = AutoDAGKVEngine.from_pretrained(model_name, max_num_blocks=max_num_blocks)
-            except Exception:
-                from benchmarks.bench_7b_realworld_rag import DualGPUSharded7BEngine
-                from benchmarks.bench_batched_lru_serving import LRUCacheManager
-                self.engine = DualGPUSharded7BEngine(model_name=model_name, max_num_blocks=max_num_blocks)
-                self.lru = LRUCacheManager(self.engine.bm_0, self.engine.bm_1)
+            self.engine = AutoDAGKVEngine.from_pretrained(
+                model_name,
+                max_num_blocks=max_num_blocks,
+                quantization=quantization,
+                block_size=block_size,
+                sharded=sharded,
+            )
 
+        self._lock = threading.RLock()
         self.total_requests = 0
         self.total_file_hits = 0
         self.total_file_lookups = 0
 
-    def _parse_files_and_query(self, messages: List[Dict[str, str]]) -> Tuple[List[str], str]:
-        return parse_files_and_query(messages)
+    def _parse_files_and_query(
+        self, messages: List[Dict[str, str]], explicit_chunks: Optional[List[str]] = None
+    ) -> Tuple[List[str], str]:
+        return parse_files_and_query(messages, explicit_chunks=explicit_chunks)
 
     @torch.inference_mode()
     def chat_completion(self, payload: Dict) -> Dict:
         t_start = time.perf_counter()
-        self.total_requests += 1
         messages = payload.get("messages", [])
-        max_tokens = int(payload.get("max_tokens", 8))
+        max_tokens = int(payload.get("max_tokens", 16))
+        dag_chunks = payload.get("dag_chunks") or payload.get("documents")
 
-        file_segments, query_str = self._parse_files_and_query(messages)
-        active_chunks = []
-        hits = 0
+        file_segments, query_str = self._parse_files_and_query(messages, explicit_chunks=dag_chunks)
 
-        t_prefill_start = time.perf_counter()
-        for seg in file_segments:
-            h_key = hashlib.sha256(seg.encode("utf-8")).hexdigest()
-            self.total_file_lookups += 1
-            if hasattr(self.engine, "_chunk_cache") and h_key in self.engine._chunk_cache:
-                chunk = self.engine._chunk_cache[h_key]
+        with self._lock:
+            self.total_requests += 1
+            active_chunks = []
+            hits = 0
+
+            t_prefill_start = time.perf_counter()
+            for seg in file_segments:
+                self.total_file_lookups += 1
+                tok_ids = torch.tensor(
+                    self.engine.tokenizer.encode(seg, add_special_tokens=False),
+                    dtype=torch.int64,
+                    device=self.engine.device,
+                )
+                h_key = self.engine.canonicalizer.compute_chunk_hash(tok_ids)
+                if h_key in self.engine._chunk_cache and h_key in self.engine.block_manager.canonical_registry:
+                    chunk = self.engine._chunk_cache[h_key]
+                    self.engine.block_manager.touch(h_key)
+                    hits += 1
+                    self.total_file_hits += 1
+                else:
+                    chunk = self.engine.prefill_canonical_chunk(tok_ids)
                 active_chunks.append(chunk)
-                hits += 1
-                self.total_file_hits += 1
-            else:
-                chunk = self.engine.prefill_canonical_chunk(seg)
-                active_chunks.append(chunk)
 
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        prefill_ms = (time.perf_counter() - t_prefill_start) * 1000.0
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            prefill_ms = (time.perf_counter() - t_prefill_start) * 1000.0
 
-        t_stitch_start = time.perf_counter()
-        req_id = f"req_{uuid.uuid4().hex[:8]}"
-        table, doc_tokens = self.engine.assemble_prompt_dag(active_chunks, seq_id=req_id)
-        if len(active_chunks) > 1:
-            self.engine.repair_bridge_tokens(table, active_chunks, top_k_percent=0.08)
+            t_stitch_start = time.perf_counter()
+            req_id = f"req_{uuid.uuid4().hex[:8]}"
+            table, doc_tokens = self.engine.assemble_prompt_dag(active_chunks, seq_id=req_id)
+            try:
+                if len(active_chunks) > 1:
+                    self.engine.repair_bridge_tokens(table, active_chunks)
 
-        # Decode user query tokens directly against the stitched multi-file KV table
-        q_ids = self.engine.tokenizer.encode(query_str, add_special_tokens=False) if query_str else []
-        cur_pos = len(doc_tokens)
-        logits = None
-        for q_tok in q_ids:
-            logits = self.engine.append_and_decode(table, token_id=q_tok, current_pos=cur_pos)
-            cur_pos += 1
+                q_ids = self.engine.tokenizer.encode(query_str, add_special_tokens=False) if query_str else []
+                cur_pos = len(doc_tokens)
+                if len(q_ids) > 1 and hasattr(self.engine, "append_and_prefill_tokens"):
+                    logits = self.engine.append_and_prefill_tokens(table, q_ids, start_pos=cur_pos)
+                    cur_pos += len(q_ids)
+                elif len(q_ids) == 1:
+                    logits = self.engine.append_and_decode(table, token_id=q_ids[0], current_pos=cur_pos)
+                    cur_pos += 1
+                else:
+                    init_tok = doc_tokens[-1] if doc_tokens else 0
+                    logits = self.engine.append_and_decode(table, token_id=init_tok, current_pos=cur_pos)
+                    cur_pos += 1
 
-        if logits is None:
-            init_tok = doc_tokens[-1] if doc_tokens else 0
-            logits = self.engine.append_and_decode(table, token_id=init_tok, current_pos=cur_pos)
-            cur_pos += 1
+                gen_ids = []
+                eos_id = getattr(self.engine.tokenizer, "eos_token_id", None)
+                for step in range(max_tokens):
+                    next_tok = int(torch.argmax(logits, dim=-1).item())
+                    gen_ids.append(next_tok)
+                    if next_tok == eos_id or step == max_tokens - 1:
+                        break
+                    logits = self.engine.append_and_decode(table, token_id=next_tok, current_pos=cur_pos)
+                    cur_pos += 1
+            finally:
+                if hasattr(self.engine, "free_sequence"):
+                    self.engine.free_sequence(table)
+                else:
+                    self.engine.block_manager.free_sequence(table)
 
-        gen_ids = []
-        for step in range(max_tokens):
-            next_tok = int(torch.argmax(logits, dim=-1).item())
-            gen_ids.append(next_tok)
-            tok_str = self.engine.tokenizer.decode([next_tok])
-            if next_tok == getattr(self.engine.tokenizer, "eos_token_id", None) or "\n" in tok_str or step == max_tokens - 1:
-                break
-            logits = self.engine.append_and_decode(table, token_id=next_tok, current_pos=cur_pos)
-            cur_pos += 1
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            stitch_decode_ms = (time.perf_counter() - t_stitch_start) * 1000.0
+            total_ms = (time.perf_counter() - t_start) * 1000.0
 
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        stitch_decode_ms = (time.perf_counter() - t_stitch_start) * 1000.0
-        total_ms = (time.perf_counter() - t_start) * 1000.0
-
-        if hasattr(self.engine, "block_manager"):
-            self.engine.block_manager.free_sequence(table)
-        else:
-            from benchmarks.bench_multiuser_codebase import release_request_blocks
-            release_request_blocks(self.engine, table)
-
-        raw_ans = self.engine.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
-        answer_text = raw_ans.split()[0].rstrip(".,;:") if raw_ans else ""
-        evictions_count = (
-            self.engine.block_manager.evictions if hasattr(self.engine, "block_manager")
-            else getattr(self, "lru", None).evictions if hasattr(self, "lru") else 0
-        )
+        answer_text = self.engine.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+        evictions_count = self.engine.block_manager.evictions
         return {
             "id": f"chatcmpl-{uuid.uuid4().hex[:10]}",
             "object": "chat.completion",
             "created": int(time.time()),
-            "model": payload.get("model", "Qwen/Qwen2.5-7B-Instruct-DAG-KV"),
+            "model": payload.get("model", "dag-kv"),
             "choices": [
                 {
                     "index": 0,
@@ -155,21 +164,28 @@ def create_http_server(service: DAGKVService, host: str = "127.0.0.1", port: int
             pass
 
         def do_GET(self):
-            if self.path in ("/v1/pool/stats", "/stats"):
-                bm = getattr(service.engine, "block_manager", None) or getattr(service.engine, "bm_0", None)
-                free_blks = len(bm.free_blocks) if bm is not None else 0
-                evictions = getattr(bm, "evictions", 0) if bm is not None else getattr(service, "lru", None).evictions if hasattr(service, "lru") else 0
+            if self.path in ("/health", "/v1/health"):
+                body = b'{"status": "ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path in ("/v1/pool/stats", "/stats"):
+                bm = service.engine.block_manager
                 body = json.dumps({
                     "total_requests": service.total_requests,
                     "total_file_hits": service.total_file_hits,
                     "total_file_lookups": service.total_file_lookups,
-                    "free_blocks": free_blks,
-                    "lru_evictions": evictions,
+                    "free_blocks": len(bm.free_blocks),
+                    "lru_evictions": bm.evictions,
                 }).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
 
         def do_POST(self):
             if self.path == "/v1/chat/completions":
@@ -181,5 +197,8 @@ def create_http_server(service: DAGKVService, host: str = "127.0.0.1", port: int
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
 
     return ThreadingHTTPServer((host, port), Handler)

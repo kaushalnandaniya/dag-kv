@@ -1,23 +1,44 @@
 """DAG-KV: Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE & LSE-Bounded Sparse Bridge Repair."""
 
-__version__ = "0.3.4"
+__version__ = "0.4.0"
 
-from .core.block_manager import BlockManager, OffsetBlockTable, LogicalBlock, PhysicalBlock
-from .core.lse_probe import LSEProbe, compute_lse_perturbation, select_bridge_tokens
+from .chunkers.ast_chunker import ASTCodeChunker, ASTDeltaCache, DeltaSyncStats
+from .chunkers.document_chunker import MarkdownChunker, SlidingDocumentChunker
+from .core.block_manager import BlockManager, LogicalBlock, OffsetBlockTable, PhysicalBlock
+from .core.lse_probe import (
+    LSEProbe,
+    compute_lse_perturbation,
+    select_adaptive_bridge_tokens,
+    select_bridge_tokens,
+    select_submodular_bridge_tokens,
+)
 from .core.quantizer import KVQuantizer
 from .core.rope_adjoint import apply_adjoint_rope, apply_rope_half, compute_rope_angles
 from .core.sink_canonicalizer import CanonicalChunk, SinkCanonicalizer
 from .devices.device_manager import DeviceInfo, DeviceManager, get_device_manager
 from .devices.shard_config import QuantizationMode, ShardConfig, TopologyMode
 from .integrations.huggingface import DAGKVModelWrapper, patch_hf_model
-from .integrations.vllm import DAGKVvLLMBlockManagerPlugin
-from .kernels.dispatch import adjoint_paged_attention, is_triton_available, sparse_bridge_attention
-from .models.base_engine import DAGKVEngine
+from .integrations.vllm import (
+    DAGKVvLLMAttentionAdapter,
+    DAGKVvLLMBlockManagerPlugin,
+    DAGKVvLLMKVConnector,
+)
+from .kernels.dispatch import (
+    adjoint_paged_attention,
+    adjoint_prefill_attention,
+    fused_kv_quant_write,
+    is_triton_available,
+    sparse_bridge_attention,
+)
 from .models.auto_engine import AutoDAGKVEngine
+from .models.base_engine import DAGKVEngine
+from .models.deepseek_engine import DeepSeekDAGKVEngine
+from .models.gemma_engine import Gemma2DAGKVEngine
 from .models.llama_engine import LlamaDAGKVEngine
 from .models.mistral_engine import MistralDAGKVEngine
-from .models.gemma_engine import Gemma2DAGKVEngine
 from .models.qwen2_dag_patch import Qwen2DAGKVEngine
+from .models.qwen3_engine import Qwen3DAGKVEngine
+from .models.sharded_engine import ShardedDAGKVEngine
 from .persistence.disk_cache import DiskKVCache
 from .persistence.pinned_cpu_pool import PinnedCPUPool
 from .serving.async_server import AsyncServer
@@ -27,6 +48,11 @@ from .worker.universal_pipeline import UniversalPipeline
 
 __all__ = [
     "__version__",
+    "ASTCodeChunker",
+    "ASTDeltaCache",
+    "DeltaSyncStats",
+    "MarkdownChunker",
+    "SlidingDocumentChunker",
     "BlockManager",
     "OffsetBlockTable",
     "LogicalBlock",
@@ -34,6 +60,8 @@ __all__ = [
     "LSEProbe",
     "compute_lse_perturbation",
     "select_bridge_tokens",
+    "select_submodular_bridge_tokens",
+    "select_adaptive_bridge_tokens",
     "KVQuantizer",
     "apply_adjoint_rope",
     "apply_rope_half",
@@ -49,15 +77,22 @@ __all__ = [
     "DAGKVModelWrapper",
     "patch_hf_model",
     "DAGKVvLLMBlockManagerPlugin",
+    "DAGKVvLLMAttentionAdapter",
+    "DAGKVvLLMKVConnector",
     "adjoint_paged_attention",
+    "adjoint_prefill_attention",
     "sparse_bridge_attention",
+    "fused_kv_quant_write",
     "is_triton_available",
     "DAGKVEngine",
     "AutoDAGKVEngine",
     "Qwen2DAGKVEngine",
+    "Qwen3DAGKVEngine",
     "LlamaDAGKVEngine",
     "MistralDAGKVEngine",
     "Gemma2DAGKVEngine",
+    "DeepSeekDAGKVEngine",
+    "ShardedDAGKVEngine",
     "DiskKVCache",
     "PinnedCPUPool",
     "ContinuousBatchingScheduler",

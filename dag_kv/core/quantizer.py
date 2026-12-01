@@ -45,6 +45,36 @@ class KVQuantizer:
         dtype = out_dtype or scale.dtype
         return quantized.to(dtype) * scale
 
+    @staticmethod
+    def quantize_fp8(
+        tensor: torch.Tensor,
+        dim: int = -1,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Per-token symmetric FP8 (E4M3) quantization with graceful INT8-range scale fallback."""
+        orig_dtype = tensor.dtype
+        fp8_dtype = getattr(torch, "float8_e4m3fn", None)
+        if fp8_dtype is None:
+            return KVQuantizer.quantize_int8(tensor, dim=dim)
+        fp8_max = 448.0
+        abs_max = torch.amax(torch.abs(tensor.float()), dim=dim, keepdim=True)
+        scale = torch.clamp(abs_max / fp8_max, min=1e-8)
+        scaled = torch.clamp(tensor.float() / scale, -fp8_max, fp8_max)
+        try:
+            q_fp8 = scaled.to(fp8_dtype)
+            return q_fp8, scale.to(orig_dtype)
+        except Exception:
+            return KVQuantizer.quantize_int8(tensor, dim=dim)
+
+    @staticmethod
+    def dequantize_fp8(
+        quantized: torch.Tensor,
+        scale: torch.Tensor,
+        out_dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
+        """Dequantizes FP8 E4M3 tensor back to floating point."""
+        dtype = out_dtype or scale.dtype
+        return quantized.to(dtype) * scale.to(dtype)
+
     @classmethod
     def quantize_int4(
         cls,

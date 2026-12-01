@@ -22,8 +22,10 @@ class QuantizationMode(str, Enum):
     """KV cache quantization precision."""
     NONE = "none"                      # Native precision (FP16, BF16, or FP32)
     FP16 = "fp16"                      # 16-bit floating point
-    INT8 = "int8"                      # 8-bit symmetric quantization (50% VRAM reduction)
-    INT4 = "int4"                      # 4-bit packed quantization (75% VRAM reduction)
+    FP8 = "fp8"                        # 8-bit E4M3 floating point (Ada/Hopper)
+    INT8 = "int8"                      # 8-bit symmetric quantization (~2.0x VRAM reduction)
+    K8V4 = "k8v4"                      # INT8 Keys + Group-32 INT4 Values (~2.53x VRAM reduction)
+    INT4 = "int4"                      # 4-bit packed quantization K8g/V32g (~3.05x VRAM reduction)
 
 
 @dataclass

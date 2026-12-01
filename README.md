@@ -2,8 +2,8 @@
 
 [![Hardware: NVIDIA | AMD ROCm | Apple Silicon MPS | CPU](https://img.shields.io/badge/Hardware-NVIDIA%20%7C%20AMD%20ROCm%20%7C%20Apple%20Silicon%20%7C%20CPU-76B900)](https://pytorch.org)
 [![Execution: Triton JIT + PyTorch Native Fallback](https://img.shields.io/badge/Kernels-Triton%20%2B%20PyTorch%20Fallback-orange)](dag_kv/kernels/)
-[![Tests: 73 Tests](https://img.shields.io/badge/Tests-73%20Tests-brightgreen)](tests/)
-[![Release: v0.3.4](https://img.shields.io/badge/Release-v0.3.4-blue)](pyproject.toml)
+[![Tests: 85 Tests](https://img.shields.io/badge/Tests-85%20Tests-brightgreen)](tests/)
+[![Release: v0.4.0](https://img.shields.io/badge/Release-v0.4.0-blue)](pyproject.toml)
 [![Paper: PDF](https://img.shields.io/badge/Paper-PDF-red?logo=adobeacrobatreader)](paper/dag_kv_paper.pdf)
 [![CI/CD: Multi-Arch Matrix](https://img.shields.io/badge/CI%2FCD-Ubuntu%20%7C%20macOS-blue?logo=githubactions)](.github/workflows/ci.yml)
 [![Docker: Multi-Arch amd64/arm64](https://img.shields.io/badge/Docker-Multi--Arch%20(amd64%2Farm64)-2496ED?logo=docker)](Dockerfile)
@@ -18,15 +18,14 @@ Existing prefix-caching architectures (e.g., **vLLM Automatic Prefix Caching**, 
 2. **Missing Cross-Chunk Causal Attention:** Chunks prefilled in isolation miss attention interactions with predecessor chunks.
 
 **DAG-KV** turns graph-structured context caching into a **universal, production-ready library** across all hardware architectures (NVIDIA, AMD ROCm, Apple Silicon MPS, and Host CPU):
-- **Query-Side Adjoint RoPE:** Exploits the orthogonal adjoint identity in $SO(2)$ to counter-rotate query vectors in GPU/CPU registers ($q_{\text{adj}} = \mathcal{R}(-\Delta) \tilde{q}$), leaving cached Key blocks **100% read-only and zero-copy in memory**.
-- **Canonical Sink Prefix:** Neutralizes the position-zero attention sink pathology by prepending a 4-token system sink during isolated prefill and slicing it off before registration.
-- **LSE Perturbation Bound & Submodular Bridge Repair:** Uses Layer-1 Online Softmax perturbation scalars $\alpha_i = \sigma(\ell_{i \to \text{prior}} - \ell_i^{\text{local}})$ with quality-diversity non-maximum suppression to select sparse Bridge Tokens for ragged micro-prefill, storing repaired keys into request-private **Copy-on-Write (CoW) Shadow Blocks** while reusing **92%–96% of the canonical KV cache untouched**.
-- **Continuous Batching & Async Engine (v0.3.0):** Concurrent GPU decode batching with `ContinuousBatchingScheduler` and OpenAI-compatible SSE streaming (`/v1/chat/completions`).
-- **Reference-Counted LRU Eviction (v0.3.0):** Automatic pruning of cold canonical chunks upon memory pressure, respecting CoW references without OOM aborts.
-- **Fused INT4 SRAM Triton Kernels (v0.3.0):** On-the-fly bit-unpacked INT4 dequantization directly inside Triton SRAM loops, cutting KV memory bandwidth by 75% compared to FP16.
-- **Model Generalization (v0.3.0):** Model-agnostic base engine supporting Meta Llama-3, Mistral, Google Gemma-2, and Qwen-2 via `AutoDAGKVEngine`.
-- **Persistent Disk KV Cache (v0.3.0):** Zero-copy safetensors-backed NVMe persistence and pinned host RAM DMA staging (`DiskKVCache` + `PinnedCPUPool`).
-- **Hardware Abstraction Layer (HAL):** Dynamic device manager with auto-discovery, topology auto-configuration (Single-GPU, Multi-GPU Pipeline, Apple Silicon MPS, CPU, and CPU-offloaded KV pooling), adaptive INT8/INT4 quantization, and seamless drop-in integrations for **Hugging Face** and **vLLM**.
+- **Query-Side Adjoint RoPE (GQA + Split-KV FlashDecoding, v0.4.0):** Exploits the orthogonal adjoint identity in $SO(2)$ to counter-rotate queries in SRAM registers ($q_{\text{adj}} = \mathcal{R}(-\Delta) \tilde{q}$), grouping all $G = H_q / H_{kv}$ GQA heads per CTA with Split-KV parallel reduction across long contexts (up to **4.16× faster 8K `B=1` FP16 decode** and **3.55× faster K8V4 decode**), leaving physical KV blocks **100% read-only and zero-copy**.
+- **Tiled Batched Adjoint Prefill & Speculative Verification (v0.4.0):** Single-pass `BLOCK_M=16` causal prefill over paged canonical pools and multi-token suffixes (`append_and_prefill_tokens`, **27×–35× faster 128-token suffix prefill**) plus speculative draft verification (`verify_draft_tokens`) with exact CoW tail rollback.
+- **Exact Layer-1 $Q_1$ RoPE-Aware LSE & Submodular Pyramid Bridge Repair (v0.4.0):** Captures true rotated Layer-1 queries $Q_1$ during isolated prefill and evaluates RoPE-aligned cross-chunk perturbation scalars $\alpha_i = \sigma(\ell_{i \to \text{prior}} - \ell_i^{\text{local}})$ with 1D NMS submodular diversity, adaptive thresholding, and mid-depth pyramid pruning ($4.0\% \to 1.5\%$) into request-private **Copy-on-Write (CoW) Shadow Blocks**.
+- **Fused Quantize-and-Scatter Kernels (FP8 / INT8 / K8V4 / INT4, v0.4.0):** Single-launch Triton quantization, nibble packing, and scatter write (`triton_fused_kv_quant_write`) with 64-bit physical indexing (`>2 GiB` pools) and in-SRAM dequantization. **K8V4** achieves **2.53× VRAM compression**, **3.0× batch concurrency**, and FP16-matching multi-hop KL.
+- **Zero-Duplication Pool-Backed Cache & 3-Tier NVMe Persistence (v0.4.0):** Releases duplicate chunk tensors immediately upon registration, syncs engine metadata via weakref LRU eviction callbacks, spills evicted quantized blocks to model-namespaced NVMe storage (`DiskKVCache` with LRU disk quotas), and stages reloads via Tier-2 `PinnedCPUPool`.
+- **Multi-GPU Pipeline Sharding & Modern Model Adapters (v0.4.0):** First-class `ShardedDAGKVEngine` with dual-GPU Ping-Pong micro-batch overlap, plus architecture adapters for **Qwen-2/2.5/3 (QK-Norm)**, **Llama-2/3**, **Mistral/Mixtral (SWA)**, **Gemma-2 (logit softcapping + alternating SWA)**, and **DeepSeek-V2/V3**.
+- **Multi-Language AST Delta & Document Chunkers (v0.4.0):** Core `ASTCodeChunker` & `ASTDeltaCache` (Python AST + TypeScript/JS, Rust, Go, C/C++, Java, Kotlin, C#) plus `MarkdownChunker` & `SlidingDocumentChunker` for live IDE re-indexing (**78.8% token reuse / 4.57× faster edits**).
+- **Interleaved Async Serving & vLLM Plugins (v0.4.0):** Continuous-batching OpenAI/SSE server (`/v1/chat/completions`, `/v1/models`, `/v1/cache/prefill`, `/v1/cache/invalidate`, Prometheus `/metrics`, sampling controls, CORS, disconnect cancellation) and vLLM `DAGKVvLLMKVConnector` / `DAGKVvLLMAttentionAdapter`.
 
 > **Research Paper:** Read the complete 3-page manuscript in [`paper/dag_kv_paper.pdf`](paper/dag_kv_paper.pdf).
 
@@ -116,6 +115,19 @@ With 64-bit physical block indexing across all Triton kernels, quantized KV pool
 | 8,192 | **K8V4 (g32)** | **12** | **3.00x** | 4,242 MiB | 29.77 ms | **179.2 tok/s** | **1.98x** |
 | 8,192 | **INT4 (K8g/V32g)** | **12** | **3.00x** | 3,528 MiB | **24.30 ms** | 156.8 tok/s | **1.73x** |
 
+#### v0.4.0 End-to-End & Kernel Evaluation (`benchmarks/eval_public_benchmarks.py`, Dual RTX 2080 Ti)
+
+| Benchmark / Configuration (RTX 2080 Ti) | Baseline | DAG-KV v0.4.0 | Measured Gain / Fidelity |
+|---|---|---|---|
+| **8K `B=1` Attention Decode — FP16 (GQA+SplitKV)** | 0.930 ms (1-split) | **0.223 ms** (GQA+Split8) | **4.16x faster** |
+| **8K `B=1` Attention Decode — K8V4 (SplitKV-4)** | 0.903 ms (1-split) | **0.255 ms** (Split4) | **3.55x faster** |
+| **Qwen2.5-3B Suffix Prefill (`Q=128`, K8V4)** | 4,764.8 ms (serial) | **134.7 ms** (batched) | **35.38x faster** |
+| **Llama-3.2-3B Suffix Prefill (`Q=128`, K8V4)** | 3,896.2 ms (serial) | **140.6 ms** (batched) | **27.71x faster** |
+| **Qwen2.5-3B RULER Permuted Multi-Needle (2.7K, K8V4)** | 1,059.9 ms (Dense) | **205.6 ms** (DAG) | **5.16x TTFT \| 3/3 (100%) EM** |
+| **Qwen2.5-3B Multi-Hop Permuted RAG (K8V4 Submod 4%+Pyr)** | KL 0.0406 (8% FP16) | **KL 0.0348** (4% K8V4) | **6/6 (100%) EM \| 2.53x VRAM** |
+| **Llama-3.2-3B Multi-Hop Permuted RAG (K8V4 Submod 4%+Pyr)** | KL 0.3482 (8% FP16) | KL 0.4844 (4% K8V4) | **5/6 EM** (matches Dense Oracle) |
+| **Core `ASTDeltaCache` Live Edit (`block_manager.py`)** | 1,552.9 ms (full) | **339.9 ms** (delta) | **4.57x faster \| 78.8% reuse** |
+
 
 
 ---
@@ -162,7 +174,7 @@ Rather than greedy top-$k$ selection, DAG-KV maximizes a spatial quality-diversi
 ## Ecosystem Integrations (Hugging Face & vLLM)
 
 ### 1. Hugging Face Drop-In Wrapper (`patch_hf_model`)
-Use DAG-KV with standard Hugging Face causal language models (Qwen, LLaMA, Mistral) in 3 lines of code:
+Use DAG-KV with standard Hugging Face causal language models (Qwen2/2.5/3, Llama-2/3, Mistral, Gemma-2, DeepSeek) in 3 lines of code:
 
 ```python
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -172,9 +184,9 @@ model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-3B-Instruct")
 tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-3B-Instruct")
 
 # Wrap model with DAG-KV position-decoupled caching (auto-detects hardware)
-dag_model = patch_hf_model(model, tokenizer, quantization="none", block_size=16)
+dag_model = patch_hf_model(model, tokenizer, quantization="k8v4", block_size=16, bridge_strategy="submodular")
 
-# Prefill documents once in isolation
+# Prefill documents once in isolation (or incrementally via AST delta sync)
 chunk_a = dag_model.prefill_chunk("File A: Authentication service implementation...")
 chunk_b = dag_model.prefill_chunk("File B: Database schema definitions...")
 
@@ -183,11 +195,15 @@ response = dag_model.generate([chunk_b, chunk_a], prompt_suffix="Question: What 
 print(response)
 ```
 
-### 2. vLLM BlockManager Plugin (`DAGKVvLLMBlockManagerPlugin`)
-Integrate DAG-KV's Content-SHA256 registry and offset block table into vLLM's continuous batching engine:
+### 2. vLLM BlockManager, Attention Adapter & KVConnector Plugins
+Integrate DAG-KV's Content-SHA256 registry, offset block table, adjoint attention wrapper (`DAGKVvLLMAttentionAdapter`), and vLLM v1 KVConnector lifecycle (`DAGKVvLLMKVConnector`):
 
 ```python
-from dag_kv.integrations.vllm import DAGKVvLLMBlockManagerPlugin
+from dag_kv.integrations.vllm import (
+    DAGKVvLLMBlockManagerPlugin,
+    DAGKVvLLMAttentionAdapter,
+    DAGKVvLLMKVConnector,
+)
 
 plugin = DAGKVvLLMBlockManagerPlugin(block_size=16)
 
@@ -240,10 +256,15 @@ Recommended Topology:
 ============================================================
 ```
 
-### Launch OpenAI-Compatible HTTP Server
+### Launch OpenAI-Compatible Async HTTP Server
 ```bash
-dag-kv serve --host 0.0.0.0 --port 8000 --model Qwen/Qwen2.5-7B-Instruct --device auto
+dag-kv serve --host 0.0.0.0 --port 8000 \
+  --model Qwen/Qwen2.5-7B-Instruct --sharded \
+  --quantization k8v4 --bridge-strategy submodular --bridge-top-k 0.04 \
+  --disk-cache /tmp/dag_kv_cache --max-disk-gb 16
 ```
+
+Supported endpoints: `/v1/chat/completions` (SSE streaming, sampling controls, structured `dag_chunks` / `documents` / `### FILE:`), `/v1/models`, `/v1/cache/prefill` (supports AST delta mode), `/v1/cache/invalidate`, `/metrics` (Prometheus text exposition), and `/health`.
 
 Query the endpoint:
 ```bash
@@ -284,114 +305,91 @@ dag-kv/
 ├── dag_kv/
 │   ├── core/
 │   │   ├── rope_adjoint.py           # Adjoint RoPE R(-Delta) implementation and mathematical proofs
-│   │   ├── sink_canonicalizer.py     # 4-token sink prefix canonicalization & SHA256 hashing
-│   │   ├── lse_probe.py              # Layer-1 LSE perturbation bound alpha_i & top-k% selector
-│   │   ├── block_manager.py          # Paged Block Pool, OffsetBlockTable & CoW Shadow Blocks
-│   │   └── quantizer.py              # Vectorized symmetric INT8 / INT4 KV cache quantizer
+│   │   ├── sink_canonicalizer.py     # 4-token sink prefix canonicalization, SHA256 & pool-backed chunks
+│   │   ├── lse_probe.py              # Exact RoPE-aware Layer-1 LSE bound + Submodular NMS & Adaptive selectors
+│   │   ├── block_manager.py          # Paged Block Pool, OffsetBlockTable, LRU eviction callbacks & CoW shadows
+│   │   └── quantizer.py              # Vectorized symmetric FP8 / INT8 / K8V4 / INT4 KV cache quantizer
+│   ├── chunkers/
+│   │   ├── ast_chunker.py            # Multi-language AST/symbol chunker & live-edit ASTDeltaCache
+│   │   └── document_chunker.py       # Markdown heading-aware & sliding paragraph document chunkers
 │   ├── devices/
 │   │   ├── shard_config.py           # Pluggable topologies: Single-GPU, Pipeline, MPS, CPU Offload
 │   │   └── device_manager.py         # Hardware Abstraction Layer auto-discovery & VRAM probing
 │   ├── kernels/
 │   │   ├── dispatch.py               # Dynamic dispatch between Triton and PyTorch fallbacks
-│   │   ├── pytorch_fallbacks.py      # Universal pure PyTorch kernels for Apple Silicon (MPS) & CPU
-│   │   ├── triton_adjoint_paged_attn.py # Turing SM75-tuned PagedAttention decode with R(-Delta_b)q
-│   │   └── triton_sparse_stitch.py      # Fused ragged micro-prefill kernel for Bridge Tokens
+│   │   ├── pytorch_fallbacks.py      # Universal PyTorch kernels (MPS, CPU, CPU-offloaded blocks, softcap, SWA)
+│   │   ├── triton_adjoint_paged_attn.py # GQA-grouped & Split-KV FlashDecoding PagedAttention (FP16/BF16/FP8/INT8/INT4)
+│   │   ├── triton_k8v4_paged_attn.py # Fused K8V4 Split-KV decode kernel (INT8 Keys + Group-32 INT4 Values)
+│   │   ├── triton_adjoint_prefill.py # Tiled BLOCK_M=16 Batched Adjoint Prefill for prompt suffixes & verification
+│   │   ├── triton_kv_write.py        # Single-launch fused quantize, nibble-pack, and paged scatter write
+│   │   └── triton_sparse_stitch.py   # Fused ragged micro-prefill kernel for Bridge Tokens
 │   ├── integrations/
-│   │   ├── huggingface.py            # Drop-in DAGKVModelWrapper & patch_hf_model adapter
-│   │   └── vllm.py                   # DAGKVvLLMBlockManagerPlugin for vLLM continuous batching
+│   │   ├── huggingface.py            # Drop-in DAGKVModelWrapper, patch_hf_model & AST-delta chat APIs
+│   │   └── vllm.py                   # DAGKVvLLMBlockManagerPlugin, AttentionAdapter & vLLM v1 KVConnector
 │   ├── models/
-│   │   ├── base_engine.py            # Model-agnostic DAGKVEngine base class for DAG assembly & decode
-│   │   ├── auto_engine.py            # AutoDAGKVEngine dynamic architecture router
-│   │   ├── llama_engine.py           # Meta Llama-3 / Llama-3.1 DAG-KV engine
-│   │   ├── mistral_engine.py         # Mistral-7B / Mixtral DAG-KV engine
-│   │   ├── gemma_engine.py           # Google Gemma-2 DAG-KV engine
-│   │   └── qwen2_dag_patch.py        # Alibaba Qwen-2 / Qwen-2.5 DAG-KV engine
+│   │   ├── base_engine.py            # Model-agnostic DAGKVEngine (Q1 LSE, pyramid repair, batched prefill, speculative)
+│   │   ├── sharded_engine.py         # Multi-GPU pipeline-sharded ShardedDAGKVEngine with Ping-Pong overlap
+│   │   ├── auto_engine.py            # AutoDAGKVEngine dynamic architecture & multi-GPU router
+│   │   ├── qwen2_dag_patch.py        # Alibaba Qwen-2 / Qwen-2.5 DAG-KV engine
+│   │   ├── qwen3_engine.py           # Alibaba Qwen-3 QK-Norm DAG-KV engine
+│   │   ├── llama_engine.py           # Meta Llama-2 / Llama-3 / Llama-3.2 DAG-KV engine
+│   │   ├── mistral_engine.py         # Mistral / Mixtral (SWA) DAG-KV engine
+│   │   ├── gemma_engine.py           # Google Gemma-2 (logit softcapping + alternating SWA) DAG-KV engine
+│   │   └── deepseek_engine.py        # DeepSeek-V2 / V3 & MLA-compatible DAG-KV engine
 │   ├── persistence/
-│   │   ├── disk_cache.py             # Zero-copy safetensors NVMe disk cache for canonical chunks
-│   │   └── pinned_cpu_pool.py        # Page-locked (pinned) Host RAM pool for high-speed DMA staging
+│   │   ├── disk_cache.py             # Model-namespaced 3-tier NVMe DiskKVCache with LRU quotas & lazy spill
+│   │   └── pinned_cpu_pool.py        # Tier-2 Page-locked (pinned) Host RAM LRU chunk cache & DMA staging
 │   ├── serving/
-│   │   ├── scheduler.py              # Async ContinuousBatchingScheduler with dynamic decode batching
-│   │   └── async_server.py           # High-throughput asyncio HTTP/1.1 and SSE streaming server
+│   │   ├── scheduler.py              # Interleaved ContinuousBatchingScheduler, sampling, cancellation & Prometheus
+│   │   └── async_server.py           # Asyncio HTTP/1.1 & SSE server (/v1/chat/completions, /v1/cache/*, /metrics)
 │   ├── worker/
 │   │   ├── universal_pipeline.py     # Universal single/dual device & CPU-offloaded pipeline
 │   │   └── dual_gpu_pipeline.py      # Dedicated Dual-GPU async prefill-decode pipeline
-│   ├── cli.py                        # Command line interface (dag-kv info, serve, --continuous-batching)
-│   └── server.py                     # OpenAI-compatible /v1/chat/completions HTTP server
+│   ├── cli.py                        # Command line interface (dag-kv info, serve --sharded --quantization ...)
+│   └── server.py                     # Threaded OpenAI-compatible HTTP server backed by AutoDAGKVEngine
 ├── configs/
 │   └── hw_rtx2080ti.yaml             # Turing SM75 tile configs, memory constraints, dual-GPU pipeline
 ├── paper/
-│   ├── dag_kv_paper.pdf              # Compiled 3-page research paper PDF (ready for publication)
-│   └── main.tex                      # LaTeX manuscript source
+│   ├── dag_kv_paper.pdf              # Compiled 3-page research paper PDF (v0.4.0, publication-grade)
+│   └── build_paper.py                # Reproducible ReportLab + Matplotlib math PDF compiler
 ├── assets/
 │   └── dag_kv_benchmarks.png         # High-resolution benchmark overview chart
 ├── .github/workflows/
 │   └── ci.yml                        # GitHub Actions Multi-Platform CI workflow
 ├── Dockerfile                        # Multi-Arch Production Dockerfile (linux/amd64, linux/arm64)
-├── tests/                            # 65/65 Passing Tests (Continuous batching, LRU, INT4, Multi-Model, Disk)
-└── benchmarks/                       # Production evaluation & benchmark suite
+├── tests/                            # 85/85 Passing Tests (Kernels, Sharding, AST Delta, 3-Tier NVMe, vLLM, Serving)
+└── benchmarks/                       # Standardized real-weight evaluation & microbenchmark suite
 ```
 
 ---
 
-## Test Suite (65/65 Tests Passing)
+## Test Suite (85/85 Tests Passing)
 
 Run the entire test suite across hardware backends:
 ```bash
 pytest -v tests/
 ```
-Output:
+Output (Dual NVIDIA RTX 2080 Ti, `v0.4.0`):
 ```text
-tests/test_brutal_stress.py::test_stress_1_sha256_dedup_and_permutation_invariance PASSED [  1%]
-tests/test_brutal_stress.py::test_stress_2_quantization_and_lse_bridge_selection PASSED [  3%]
-tests/test_brutal_stress.py::test_stress_3_kv_pool_exhaustion_and_cow_refcount PASSED [  4%]
-tests/test_brutal_stress.py::test_stress_4_extreme_32k_rope_gqa_and_parity PASSED [  6%]
-tests/test_brutal_stress.py::test_stress_5_multithreaded_http_server_hammering PASSED [  7%]
-tests/test_brutal_stress.py::test_stress_6_dual_gpu_and_exception_rollback PASSED [  9%]
-tests/test_continuous_batching.py::test_continuous_batching_scheduler PASSED [ 10%]
-tests/test_continuous_batching.py::test_async_server_http_and_sse PASSED [ 12%]
-tests/test_core_components.py::test_sink_canonicalizer PASSED            [ 13%]
-tests/test_core_components.py::test_lse_probe_and_bridge_selection PASSED [ 15%]
-tests/test_core_components.py::test_block_manager_cow_and_assembly PASSED [ 16%]
-tests/test_device_manager.py::test_device_manager_singleton_and_probing PASSED [ 18%]
-tests/test_device_manager.py::test_shard_config_presets PASSED           [ 20%]
-tests/test_device_manager.py::test_auto_detect_topology PASSED           [ 21%]
-tests/test_disk_persistence.py::test_disk_kv_cache_save_and_load PASSED  [ 23%]
-tests/test_disk_persistence.py::test_persistence_across_simulated_restart PASSED [ 24%]
-tests/test_disk_persistence.py::test_pinned_cpu_pool_transfer PASSED     [ 26%]
-tests/test_disk_persistence.py::test_engine_disk_cache_zero_prefill PASSED [ 27%]
-tests/test_dual_gpu_pipeline.py::test_dual_gpu_disaggregated_prefill_and_stitch PASSED [ 29%]
-tests/test_dynamic_blocks.py::test_dynamic_block_size_allocation[8] PASSED [ 30%]
-tests/test_dynamic_blocks.py::test_dynamic_block_size_allocation[16] PASSED [ 32%]
-tests/test_dynamic_blocks.py::test_dynamic_block_size_allocation[32] PASSED [ 33%]
-tests/test_dynamic_blocks.py::test_attention_with_variable_block_sizes[8] PASSED [ 35%]
-tests/test_dynamic_blocks.py::test_attention_with_variable_block_sizes[32] PASSED [ 36%]
-tests/test_fused_int4.py::test_block_manager_int4_allocation PASSED      [ 38%]
-tests/test_fused_int4.py::test_pytorch_int4_fallback_cpu PASSED          [ 40%]
-tests/test_fused_int4.py::test_fused_int4_triton_vs_pytorch_parity PASSED [ 41%]
-tests/test_hf_integration.py::test_vllm_block_manager_plugin PASSED      [ 43%]
-tests/test_hf_integration.py::test_hf_wrapper_cpu_offline PASSED         [ 44%]
-tests/test_lru_eviction.py::test_lru_eviction_lifecycle PASSED           [ 46%]
-tests/test_lru_eviction.py::test_lru_protection_of_active_sequences PASSED [ 47%]
-tests/test_lru_eviction.py::test_ensure_capacity_and_exhaustion PASSED   [ 49%]
-tests/test_model_generalization.py::test_auto_engine_routing PASSED      [ 50%]
-tests/test_model_generalization.py::test_llama_end_to_end_dag PASSED     [ 52%]
-tests/test_model_generalization.py::test_mistral_end_to_end_dag PASSED   [ 53%]
-tests/test_model_generalization.py::test_gemma2_end_to_end_dag PASSED    [ 55%]
-tests/test_pytorch_fallback.py::test_pytorch_adjoint_paged_attention_cpu PASSED [ 56%]
-tests/test_pytorch_fallback.py::test_pytorch_vs_triton_adjoint_paged_attention_parity PASSED [ 58%]
-tests/test_pytorch_fallback.py::test_pytorch_vs_triton_sparse_bridge_parity PASSED [ 60%]
-tests/test_quantization.py::test_kv_quantizer_int8_accuracy PASSED       [ 61%]
-tests/test_quantization.py::test_kv_quantizer_int4_accuracy PASSED       [ 63%]
-tests/test_quantization.py::test_block_manager_int8_quantization_lifecycle PASSED [ 64%]
-tests/test_rope_adjoint.py::test_rope_adjoint_identity_scalar ... PASSED [ 76%]
-tests/test_rope_adjoint.py::test_rope_adjoint_batched_multihead ... PASSED [ 83%]
-tests/test_rotate_half_orthogonality PASSED        [ 84%]
-tests/test_sparse_bridge_e2e.py::test_qwen2_dag_kv_e2e_stitching_and_repair PASSED [ 86%]
-tests/test_triton_sm75.py::test_triton_adjoint_paged_attention_accuracy ... PASSED [ 95%]
-tests/test_triton_sm75.py::test_triton_sparse_bridge_attention_accuracy ... PASSED [ 98%]
-tests/test_triton_sm75.py::test_turing_sm75_shared_memory_limits PASSED  [100%]
+tests/test_brutal_stress.py (6 tests) .............. PASSED
+tests/test_continuous_batching.py (2 tests) ........ PASSED
+tests/test_core_components.py (3 tests) ............ PASSED
+tests/test_device_manager.py (3 tests) ............. PASSED
+tests/test_disk_persistence.py (4 tests) ........... PASSED
+tests/test_dual_gpu_pipeline.py (1 test) ........... PASSED
+tests/test_dynamic_blocks.py (5 tests) ............. PASSED
+tests/test_fused_int4.py (11 tests) ................ PASSED
+tests/test_hf_integration.py (2 tests) ............. PASSED
+tests/test_lru_eviction.py (3 tests) ............... PASSED
+tests/test_model_generalization.py (4 tests) ....... PASSED
+tests/test_pytorch_fallback.py (3 tests) ........... PASSED
+tests/test_quantization.py (3 tests) ............... PASSED
+tests/test_rope_adjoint.py (13 tests) .............. PASSED
+tests/test_sparse_bridge_e2e.py (1 test) ........... PASSED
+tests/test_triton_sm75.py (9 tests) ................ PASSED
+tests/test_v04_upgrades.py (12 tests) .............. PASSED
 
-============================= 65 passed in 188.22s =============================
+============================= 85 passed in 34.68s ==============================
 ```
 
 ---
