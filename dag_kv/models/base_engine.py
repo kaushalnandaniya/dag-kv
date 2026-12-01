@@ -517,6 +517,8 @@ class DAGKVEngine(ABC):
         seq_id: str = "seq_0",
     ) -> Tuple[OffsetBlockTable, List[int]]:
         """Assembles logical block table for a sequence of chunks."""
+        if self._sink_phys_block is None and self._num_sink > 0:
+            self._ensure_sink_block_initialized()
         chunk_sequence = []
         global_pos = self._num_sink if self._sink_phys_block is not None else 0
         all_tokens = list(self.canonicalizer.sink_token_ids) if self._sink_phys_block is not None else []

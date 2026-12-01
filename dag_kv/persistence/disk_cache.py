@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Union
 import torch
 
 from dag_kv.core.sink_canonicalizer import CanonicalChunk
+from dag_kv.observability.tracing import trace_span
 
 _HAS_SAFETENSORS = False
 try:
@@ -27,7 +28,9 @@ except ImportError:
 
 
 class DiskKVCache:
-    """Manages persistent on-disk storage of CanonicalChunks with LRU quotas and VRAM spill."""
+    """Manages persistent 4-tier canonical chunk storage (Pinned RAM -> NVMe -> Cluster Fabric)."""
+
+    SCHEMA_VERSION: str = "1.0"
 
     def __init__(
         self,
@@ -36,6 +39,8 @@ class DiskKVCache:
         max_disk_bytes: Optional[int] = None,
         pinned_pool: Optional[Any] = None,
         store_layer1_lse_only: bool = True,
+        remote_store: Optional[Any] = None,
+        remote_write_through: bool = True,
     ):
         if cache_dir is None:
             base_dir = Path.home() / ".cache" / "dag-kv" / "canonical_chunks"
@@ -48,11 +53,25 @@ class DiskKVCache:
         self.max_disk_bytes = max_disk_bytes
         self.pinned_pool = pinned_pool
         self.store_layer1_lse_only = store_layer1_lse_only
+        self.remote_store = remote_store
+        self.remote_write_through = remote_write_through
 
         self._meta_file = self.cache_dir / "index.json"
         self._index: Dict[str, Dict] = self._load_index()
         self.disk_evictions: int = 0
         self.spill_writes: int = 0
+        self.remote_hits: int = 0
+        self.remote_puts: int = 0
+
+    @classmethod
+    def _validate_and_migrate_meta(cls, meta: Dict[str, Any]) -> Dict[str, Any]:
+        """Validates frozen schema version and migrates legacy v0.x metadata entries."""
+        out = dict(meta)
+        ver = str(out.get("schema_version", "0.9"))
+        if ver.split(".")[0] not in ("0", "1"):
+            raise ValueError(f"Unsupported DAG-KV disk schema version: {ver} (expected 1.x)")
+        out["schema_version"] = cls.SCHEMA_VERSION
+        return out
 
     def _load_index(self) -> Dict[str, Dict]:
         if self._meta_file.exists():
@@ -109,12 +128,19 @@ class DiskKVCache:
         return evicted
 
     def has_chunk(self, chunk_id: str) -> bool:
-        """Returns True if the chunk is present on disk (or Tier-2 pinned pool)."""
+        """Returns True if the chunk is present in Tier-2 RAM, Tier-3 NVMe, or Tier-4 Cluster Fabric."""
         if self.pinned_pool is not None and self.pinned_pool.has_chunk(chunk_id):
             return True
         path_st = self.cache_dir / f"{chunk_id}.safetensors"
         path_pt = self.cache_dir / f"{chunk_id}.pt"
-        return path_st.exists() or path_pt.exists()
+        if path_st.exists() or path_pt.exists():
+            return True
+        if self.remote_store is not None:
+            try:
+                return bool(self.remote_store.has_chunk(chunk_id))
+            except Exception:
+                return False
+        return False
 
     def save_chunk(self, chunk: CanonicalChunk, metadata: Optional[Dict] = None) -> Path:
         """Serializes and saves a CanonicalChunk to disk (with compact Layer-1 LSE + Q1 probe)."""
@@ -145,6 +171,7 @@ class DiskKVCache:
 
         now = time.time()
         meta_dict = {
+            "schema_version": self.SCHEMA_VERSION,
             "chunk_id": chunk.chunk_id,
             "length": str(chunk.length),
             "created_at": str(now),
@@ -162,6 +189,7 @@ class DiskKVCache:
 
         size_bytes = chunk_path.stat().st_size if chunk_path.exists() else 0
         self._index[chunk.chunk_id] = {
+            "schema_version": self.SCHEMA_VERSION,
             "length": chunk.length,
             "path": str(chunk_path),
             "created_at": now,
@@ -169,6 +197,12 @@ class DiskKVCache:
             "size_bytes": size_bytes,
             "format": "fp_compact",
         }
+        if self.remote_store is not None and self.remote_write_through and chunk_path.exists():
+            try:
+                self.remote_store.put_chunk(chunk.chunk_id, chunk_path.read_bytes(), meta_dict)
+                self.remote_puts += 1
+            except Exception:
+                pass
         self._enforce_disk_quota(protected_id=chunk.chunk_id)
         self._save_index()
         return chunk_path
@@ -190,15 +224,40 @@ class DiskKVCache:
         path_pt = self.cache_dir / f"{chunk_id}.pt"
 
         file_meta: Dict = {}
+        if not (path_st.exists() or path_pt.exists()) and self.remote_store is not None:
+            # Tier-4 Cluster Fabric fetch + promote to local NVMe cache
+            with trace_span("dagkv.tier4_remote_fetch", {"chunk_id": chunk_id, "namespace": self.namespace or "default"}) as sp:
+                fetched = self.remote_store.get_chunk(chunk_id)
+                sp.set_attribute("hit", fetched is not None)
+            if fetched is not None:
+                raw_bytes, rmeta = fetched
+                rmeta = self._validate_and_migrate_meta(rmeta)
+                dest_path = path_st if _HAS_SAFETENSORS else path_pt
+                dest_path.write_bytes(raw_bytes)
+                now = time.time()
+                self._index[chunk_id] = {
+                    "schema_version": self.SCHEMA_VERSION,
+                    "length": int(rmeta.get("length", 0)),
+                    "path": str(dest_path),
+                    "created_at": float(rmeta.get("created_at", now)),
+                    "last_accessed": now,
+                    "size_bytes": len(raw_bytes),
+                    "quantization": str(rmeta.get("quantization", "none")),
+                    "format": str(rmeta.get("format", "fp_compact")),
+                }
+                self.remote_hits += 1
+                self._enforce_disk_quota(protected_id=chunk_id)
+                self._save_index()
+
         if path_st.exists() and _HAS_SAFETENSORS:
             tensors = safetensors.torch.load_file(str(path_st), device="cpu")
             entry = self._index.get(chunk_id, {})
             length = int(entry.get("length", tensors["token_ids"].shape[0] if "token_ids" in tensors else 0))
-            file_meta = dict(entry)
+            file_meta = self._validate_and_migrate_meta(entry)
         elif path_pt.exists():
             data = torch.load(path_pt, map_location="cpu", weights_only=False)
             tensors = data["tensors"]
-            file_meta = dict(data.get("meta", {}))
+            file_meta = self._validate_and_migrate_meta(data.get("meta", {}))
             length = int(file_meta.get("length", tensors["token_ids"].shape[0] if "token_ids" in tensors else 0))
         else:
             return None
@@ -287,6 +346,12 @@ class DiskKVCache:
                 deleted = True
         self._index.pop(chunk_id, None)
         self._save_index()
+        if self.remote_store is not None:
+            try:
+                if self.remote_store.delete_chunk(chunk_id):
+                    deleted = True
+            except Exception:
+                pass
         return deleted
 
     def list_cached_chunks(self) -> List[str]:
@@ -318,6 +383,7 @@ class DiskKVCache:
         chunk_path = self._get_chunk_path(chunk_id)
         now = time.time()
         meta_dict = {
+            "schema_version": self.SCHEMA_VERSION,
             "chunk_id": chunk_id,
             "length": str(length),
             "quantization": str(block_manager.quantization),
@@ -331,6 +397,7 @@ class DiskKVCache:
 
         size_bytes = chunk_path.stat().st_size if chunk_path.exists() else 0
         self._index[chunk_id] = {
+            "schema_version": self.SCHEMA_VERSION,
             "length": length,
             "path": str(chunk_path),
             "created_at": now,
@@ -339,6 +406,12 @@ class DiskKVCache:
             "quantization": str(block_manager.quantization),
             "format": "quant_spill",
         }
+        if self.remote_store is not None and self.remote_write_through and chunk_path.exists():
+            try:
+                self.remote_store.put_chunk(chunk_id, chunk_path.read_bytes(), meta_dict)
+                self.remote_puts += 1
+            except Exception:
+                pass
         self.spill_writes += 1
         self._enforce_disk_quota(protected_id=chunk_id)
         self._save_index()
