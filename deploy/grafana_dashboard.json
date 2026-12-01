@@ -1,0 +1,61 @@
+{
+  "title": "DAG-KV Production Serving & Cache Telemetry",
+  "uid": "dag-kv-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "gauge",
+      "title": "Canonical Chunk Cache Hit Rate (%)",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "dag_kv_canonical_hit_rate_percent", "refId": "A" }],
+      "fieldConfig": { "defaults": { "min": 0, "max": 100, "unit": "percent" } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Avg TTFT (ms)",
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "dag_kv_avg_ttft_ms", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Avg TPOT (ms/tok)",
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "dag_kv_avg_tpot_ms", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Active Decode Batch Size",
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "dag_kv_running_batch_size", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Requests Throughput (Total / Completed / Cancelled)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "targets": [
+        { "expr": "rate(dag_kv_requests_total[1m])", "legendFormat": "received/s", "refId": "A" },
+        { "expr": "rate(dag_kv_requests_completed_total[1m])", "legendFormat": "completed/s", "refId": "B" },
+        { "expr": "rate(dag_kv_requests_cancelled_total[1m])", "legendFormat": "cancelled/s", "refId": "C" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "KV Pool Free Blocks & LRU Evictions",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "targets": [
+        { "expr": "dag_kv_free_blocks", "legendFormat": "free_blocks", "refId": "A" },
+        { "expr": "rate(dag_kv_evictions_total[5m])", "legendFormat": "evictions/s", "refId": "B" }
+      ]
+    }
+  ]
+}
