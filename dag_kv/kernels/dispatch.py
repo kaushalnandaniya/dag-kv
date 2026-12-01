@@ -190,8 +190,35 @@ def sparse_bridge_attention(
             bsz, num_heads, num_bridge, head_dim = q_bridge.shape
             if num_bridge == 0:
                 return torch.empty_like(q_bridge)
-            max_blocks = block_tables.shape[1]
             block_size = k_pool.shape[2]
+
+            # Fast path: use tiled BLOCK_M=16 Tensor Core kernel for INT8 / FP8 / K8V4 when >= 4 bridge tokens!
+            # Cuts KV HBM traffic up to 16x and replaces per-token decode loops with a single fused launch.
+            if (
+                block_size >= 16
+                and num_bridge >= 4
+                and k_pool.dtype != torch.uint8
+            ):
+                return triton_adjoint_prefill_attention(
+                    q=q_bridge,
+                    q_positions=bridge_positions,
+                    k_pool=k_pool,
+                    v_pool=v_pool,
+                    block_tables=block_tables,
+                    offset_tables=offset_tables,
+                    sm_scale=sm_scale,
+                    base=base,
+                    block_start_tables=block_start_tables,
+                    valid_lens_tables=valid_lens_tables,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
+                    delta_bias=delta_bias,
+                    attn_logit_softcapping=attn_logit_softcapping,
+                    sliding_window=sliding_window,
+                    inv_freq=inv_freq,
+                )
+
+            max_blocks = block_tables.shape[1]
             bm = bsz * num_bridge
 
             q_flat = q_bridge.transpose(1, 2).reshape(bm, num_heads, 1, head_dim).contiguous()

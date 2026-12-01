@@ -14,6 +14,8 @@ Upgrades in v0.4.0:
 """
 
 from abc import ABC
+import bisect
+from collections import OrderedDict
 import math
 from typing import Dict, List, Optional, Tuple, Union
 import weakref
@@ -21,7 +23,12 @@ import torch
 from transformers import PreTrainedModel, PreTrainedTokenizer
 
 from dag_kv.core.block_manager import BlockManager, LogicalBlock, OffsetBlockTable
-from dag_kv.core.lse_probe import LSEProbe
+from dag_kv.core.lse_probe import (
+    BridgeSelectionResult,
+    LSEProbe,
+    compute_lse_perturbation,
+    compute_query_relevance_scores,
+)
 from dag_kv.core.rope_adjoint import compute_inv_freq, rotate_half
 from dag_kv.core.sink_canonicalizer import CanonicalChunk, SinkCanonicalizer
 from dag_kv.devices.device_manager import get_device_manager
@@ -54,6 +61,9 @@ class DAGKVEngine(ABC):
         bridge_strategy: str = "submodular",
         pyramid_schedule: Optional[List[Tuple[int, float]]] = None,
         alpha_threshold: float = 0.20,
+        enable_prefix_bypass: bool = True,
+        max_repaired_prefixes: int = 16,
+        enable_query_guided_bridge: bool = True,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -141,10 +151,31 @@ class DAGKVEngine(ABC):
         self._sink_phys_block: Optional[int] = None
         self._num_sink: int = self.canonicalizer.num_sink_tokens
         self._cuda_graph_runners: Dict[int, object] = {}
+        self.enable_prefix_bypass: bool = enable_prefix_bypass
+        self.enable_query_guided_bridge: bool = enable_query_guided_bridge
+        self._max_repaired_prefixes: int = max(0, int(max_repaired_prefixes))
+        self._repaired_prefix_deltas: "OrderedDict[Tuple, Dict[str, torch.Tensor]]" = OrderedDict()
+        self.prefix_bypass_hits: int = 0
+        self.prefix_bypass_misses: int = 0
+        self._special_token_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
+
+    def _invalidate_prefixes_containing(self, chunk_id: str) -> None:
+        if not self._repaired_prefix_deltas:
+            return
+        stale_keys = [k for k in self._repaired_prefix_deltas.keys() if chunk_id in k[0]]
+        for k in stale_keys:
+            self._repaired_prefix_deltas.pop(k, None)
+
+    def clear_prefix_cache(self) -> int:
+        """Clears cached repaired bridge-token deltas (zero BlockManager pool impact)."""
+        n = len(self._repaired_prefix_deltas)
+        self._repaired_prefix_deltas.clear()
+        return n
 
     def _on_chunk_evicted(self, chunk_id: str) -> None:
         """Synchronizes engine metadata cache when BlockManager evicts a chunk under LRU."""
         self._chunk_cache.pop(chunk_id, None)
+        self._invalidate_prefixes_containing(chunk_id)
 
     def get_model_namespace(self) -> str:
         """Returns deterministic namespace string preventing cross-model DiskKVCache collisions."""
@@ -247,8 +278,10 @@ class DAGKVEngine(ABC):
         angles = deltas.unsqueeze(-1) * self.inv_freq.unsqueeze(0)
         angles = torch.cat([angles, angles], dim=-1)
         scale = self.rope_attention_scaling
-        cos_cache = (torch.cos(angles) * scale).to(dtype=self.dtype)
-        sin_cache = (torch.sin(angles) * scale).to(dtype=self.dtype)
+        cos_f32 = torch.cos(angles) * scale
+        sin_f32 = torch.sin(angles) * scale
+        cos_cache = cos_f32.to(dtype=self.dtype)
+        sin_cache = sin_f32.to(dtype=self.dtype)
         freq_sig = (float(self.inv_freq[0].item()), float(self.inv_freq[-1].item()), int(self.inv_freq.numel()))
 
         _GLOBAL_COS_SIN_CACHE[(self.head_dim, float(self.rope_base), 32768, self.device)] = (
@@ -260,14 +293,25 @@ class DAGKVEngine(ABC):
         _GLOBAL_COS_SIN_CACHE[(self.head_dim, float(self.rope_base), 32768, self.device, self.dtype, None)] = (
             cos_cache, sin_cache, 32768
         )
+        _GLOBAL_COS_SIN_CACHE[(self.head_dim, float(self.rope_base), 32768, self.device, torch.float32, freq_sig)] = (
+            cos_f32, sin_f32, 32768
+        )
+        _GLOBAL_COS_SIN_CACHE[(self.head_dim, float(self.rope_base), 32768, self.device, torch.float32, None)] = (
+            cos_f32, sin_f32, 32768
+        )
         # Zero-copy slice for legacy callers requesting max_delta=16384
         cos_16k = cos_cache[16384 : 16384 + 32769]
         sin_16k = sin_cache[16384 : 16384 + 32769]
+        cos_16k_f32 = cos_f32[16384 : 16384 + 32769]
+        sin_16k_f32 = sin_f32[16384 : 16384 + 32769]
         _GLOBAL_COS_SIN_CACHE[(self.head_dim, float(self.rope_base), 16384, self.device)] = (
             cos_16k, sin_16k, 16384
         )
         _GLOBAL_COS_SIN_CACHE[(self.head_dim, float(self.rope_base), 16384, self.device, self.dtype, freq_sig)] = (
             cos_16k, sin_16k, 16384
+        )
+        _GLOBAL_COS_SIN_CACHE[(self.head_dim, float(self.rope_base), 16384, self.device, torch.float32, freq_sig)] = (
+            cos_16k_f32, sin_16k_f32, 16384
         )
 
     def _write_sink_block_to_pool(self, sink_k: torch.Tensor, sink_v: torch.Tensor) -> int:
@@ -509,6 +553,7 @@ class DAGKVEngine(ABC):
         evicted = self.block_manager.invalidate_chunk(chunk_id)
         if evicted:
             self._chunk_cache.pop(chunk_id, None)
+        self._invalidate_prefixes_containing(chunk_id)
         return evicted
 
     def assemble_prompt_dag(
@@ -547,24 +592,201 @@ class DAGKVEngine(ABC):
                 blk.logical_idx = idx
         return table, all_tokens
 
-    @torch.inference_mode()
-    def repair_bridge_tokens(
+    def _map_global_pos_to_cow_slots(
+        self,
+        table: OffsetBlockTable,
+        global_positions: List[int],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Maps global token positions to batched CoW shadow `(phys_ids, slot_offs)`."""
+        cum_starts: List[int] = []
+        cum = 0
+        for b in table.blocks:
+            cum_starts.append(cum)
+            cum += b.valid_tokens
+
+        logical_indices: List[int] = []
+        slot_offs: List[int] = []
+        for g_i in global_positions:
+            idx = bisect.bisect_right(cum_starts, g_i) - 1
+            if 0 <= idx < len(table.blocks) and g_i < cum_starts[idx] + table.blocks[idx].valid_tokens:
+                logical_indices.append(idx)
+                slot_offs.append(g_i - cum_starts[idx])
+
+        phys_ids = self.block_manager.create_cow_shadow_blocks_batch(table, logical_indices)
+        return (
+            torch.tensor(phys_ids, dtype=torch.long, device=self.device),
+            torch.tensor(slot_offs, dtype=torch.long, device=self.device),
+        )
+
+    def _prefix_config_tag(
+        self,
+        k_pct: float,
+        strategy: Optional[str],
+        pyramid_schedule: Optional[List[Tuple[int, float]]],
+    ) -> Tuple:
+        strat = strategy if strategy is not None else self.bridge_strategy
+        sched = tuple(sorted((pyramid_schedule if pyramid_schedule is not None else (self.pyramid_schedule or []))))
+        return (round(float(k_pct), 6), str(strat), sched, self.quantization)
+
+    def _compute_suffix_query_relevance(
+        self,
+        chunks: List[CanonicalChunk],
+        start_chunk_idx: int,
+        suffix_ids: Optional[List[int]],
+    ) -> Optional[List[torch.Tensor]]:
+        """Computes Neural-IDF suffix-to-chunk relevance for chunks[start_chunk_idx:]."""
+        if not suffix_ids or start_chunk_idx >= len(chunks):
+            return None
+        q_clean = [t for t in suffix_ids if t not in self._special_token_ids]
+        if not q_clean:
+            return None
+        target_chunks = chunks[start_chunk_idx:]
+        lengths = [c.length for c in target_chunks]
+        if sum(lengths) == 0:
+            return None
+
+        q_t = torch.tensor(q_clean, dtype=torch.long, device=self.device)
+        all_c_ids = torch.cat([c.token_ids.to(self.device) for c in target_chunks], dim=0)
+        q_emb = self.embed_tokens(q_t)
+        c_emb = self.embed_tokens(all_c_ids)
+        return compute_query_relevance_scores(c_emb, q_emb, lengths)
+
+    def _apply_cached_prefix_deltas(
         self,
         table: OffsetBlockTable,
         chunks: List[CanonicalChunk],
-        top_k_percent: Optional[float] = None,
-        strategy: Optional[str] = None,
-        pyramid_schedule: Optional[List[Tuple[int, float]]] = None,
-    ) -> Dict:
-        """Executes exact RoPE-aware Layer-1 LSE Probe and sparse micro-prefill repair.
+        k_pct: float,
+        strategy: Optional[str],
+        pyramid_schedule: Optional[List[Tuple[int, float]]],
+        required_gpos_per_chunk: Optional[Dict[int, List[int]]] = None,
+    ) -> Tuple[int, int]:
+        """Restores cached repaired bridge-token KV slots for any matching leading chunk prefix.
 
-        Supports greedy, submodular NMS diversity (default), adaptive threshold budgets,
-        and layer-wise pyramid pruning (e.g. 4% -> 1.5% across layers).
+        Returns `(matched_prefix_chunks, restored_token_count)`. Uses compact per-slot delta
+        storage so zero BlockManager physical blocks are pinned across requests. When
+        `required_gpos_per_chunk` is supplied (Query-Guided LSE), verifies that each cached
+        chunk delta covers >=80% of the current query's high-relevance spans before bypassing.
         """
-        k_pct = top_k_percent if top_k_percent is not None else self.bridge_top_k
-        if len(chunks) <= 1 or k_pct <= 0.0:
-            return {"num_repaired": 0, "bridge_results": []}
+        if not self.enable_prefix_bypass or self._max_repaired_prefixes <= 0 or len(chunks) <= 1:
+            return 1, 0
 
+        cfg_tag = self._prefix_config_tag(k_pct, strategy, pyramid_schedule)
+        cids = [c.chunk_id for c in chunks]
+
+        matched_entries = []
+        matched_chunks = 1
+        for chunk_idx in range(1, len(chunks)):
+            key = (tuple(cids[: chunk_idx + 1]), cfg_tag)
+            entry = self._repaired_prefix_deltas.get(key)
+            if entry is None:
+                break
+            if required_gpos_per_chunk is not None:
+                req_pos = required_gpos_per_chunk.get(chunk_idx)
+                if req_pos:
+                    cached_set = set(entry["global_pos"])
+                    covered = sum(1 for gp in req_pos if gp in cached_set)
+                    if covered < 0.8 * len(req_pos):
+                        break
+            self._repaired_prefix_deltas.move_to_end(key)
+            matched_entries.append(entry)
+            matched_chunks = chunk_idx + 1
+
+        if not matched_entries:
+            self.prefix_bypass_misses += 1
+            return 1, 0
+
+        self.prefix_bypass_hits += 1
+        all_gpos: List[int] = []
+        k_parts, v_parts, ks_parts, vs_parts = [], [], [], []
+        for entry in matched_entries:
+            if entry["global_pos"]:
+                all_gpos.extend(entry["global_pos"])
+                k_parts.append(entry["k"])
+                v_parts.append(entry["v"])
+                if "ks" in entry:
+                    ks_parts.append(entry["ks"])
+                    vs_parts.append(entry["vs"])
+
+        if not all_gpos:
+            return matched_chunks, 0
+
+        phys_t, slots_t = self._map_global_pos_to_cow_slots(table, all_gpos)
+        bm = self.block_manager
+        pool_dev = bm.k_pool.device
+        phys_p = phys_t.to(pool_dev)
+        slots_p = slots_t.to(pool_dev)
+
+        k_cat = torch.cat(k_parts, dim=0).to(pool_dev)
+        v_cat = torch.cat(v_parts, dim=0).to(pool_dev)
+        bm.k_pool[phys_p, :, :, slots_p, :] = k_cat
+        bm.v_pool[phys_p, :, :, slots_p, :] = v_cat
+        if bm.k_scale_pool is not None and ks_parts:
+            bm.k_scale_pool[phys_p, :, :, slots_p, :] = torch.cat(ks_parts, dim=0).to(pool_dev)
+            bm.v_scale_pool[phys_p, :, :, slots_p, :] = torch.cat(vs_parts, dim=0).to(pool_dev)
+
+        return matched_chunks, len(all_gpos)
+
+    def _store_prefix_deltas(
+        self,
+        chunks: List[CanonicalChunk],
+        per_chunk_slices: List[Tuple[int, List[int], int, int]],
+        orig_phys_ids: torch.Tensor,
+        orig_slot_offs: torch.Tensor,
+        k_pct: float,
+        strategy: Optional[str],
+        pyramid_schedule: Optional[List[Tuple[int, float]]],
+    ) -> None:
+        """Snapshots compact post-repair bridge-token KV slots into the bounded prefix-bypass LRU."""
+        if not self.enable_prefix_bypass or self._max_repaired_prefixes <= 0:
+            return
+
+        cfg_tag = self._prefix_config_tag(k_pct, strategy, pyramid_schedule)
+        cids = [c.chunk_id for c in chunks]
+        bm = self.block_manager
+        pool_dev = bm.k_pool.device
+        phys_p = orig_phys_ids.to(pool_dev)
+        slots_p = orig_slot_offs.to(pool_dev)
+
+        # Single batched read across all L layers for all repaired bridge tokens
+        k_all = bm.k_pool[phys_p, :, :, slots_p, :].detach().clone()
+        v_all = bm.v_pool[phys_p, :, :, slots_p, :].detach().clone()
+        ks_all = bm.k_scale_pool[phys_p, :, :, slots_p, :].detach().clone() if bm.k_scale_pool is not None else None
+        vs_all = bm.v_scale_pool[phys_p, :, :, slots_p, :].detach().clone() if bm.v_scale_pool is not None else None
+
+        for chunk_idx, gpos_list, s_off, e_off in per_chunk_slices:
+            key = (tuple(cids[: chunk_idx + 1]), cfg_tag)
+            entry: Dict[str, object] = {
+                "global_pos": list(gpos_list),
+                "k": k_all[s_off:e_off],
+                "v": v_all[s_off:e_off],
+            }
+            if ks_all is not None and vs_all is not None:
+                entry["ks"] = ks_all[s_off:e_off]
+                entry["vs"] = vs_all[s_off:e_off]
+            self._repaired_prefix_deltas[key] = entry
+            self._repaired_prefix_deltas.move_to_end(key)
+
+        while len(self._repaired_prefix_deltas) > self._max_repaired_prefixes:
+            self._repaired_prefix_deltas.popitem(last=False)
+
+    def _probe_bridge_tokens(
+        self,
+        chunks: List[CanonicalChunk],
+        start_chunk_idx: int,
+        k_pct: float,
+        strategy: Optional[str],
+        suffix_ids: Optional[List[int]] = None,
+        query_guided: Optional[bool] = None,
+        precomputed_rels: Optional[List[torch.Tensor]] = None,
+    ):
+        """Runs exact RoPE-aware Layer-1 LSE probing for chunks[start_chunk_idx:].
+
+        When `suffix_ids` or `precomputed_rels` are provided and query-guided selection is
+        enabled (`0 < k_pct < 1.0`), weights Layer-1 LSE perturbation `alpha_i` by
+        Neural-IDF suffix-to-chunk relevance and allocates the `k_pct` bridge budget globally
+        across target chunks (falling back cleanly to standard per-chunk LSE selection when
+        no discriminative query peak exists).
+        """
         sink_off = self._num_sink if self._sink_phys_block is not None else 0
         chunk_starts: List[int] = []
         cur = sink_off
@@ -572,27 +794,132 @@ class DAGKVEngine(ABC):
             chunk_starts.append(cur)
             cur += c.length
 
+        # O(K) prefetch of Layer-1 keys instead of O(K^2) redundant reconstructions
+        layer1_ks = [c.get_layer1_k(device=self.device) for c in chunks]
+        gqa = self.num_heads // self.num_kv_heads
+
+        use_qg = (
+            (query_guided if query_guided is not None else self.enable_query_guided_bridge)
+            and 0.0 < k_pct < 1.0
+            and (precomputed_rels is not None or suffix_ids is not None)
+        )
+        rels: Optional[List[torch.Tensor]] = None
+        if use_qg:
+            rels = precomputed_rels if precomputed_rels is not None else self._compute_suffix_query_relevance(
+                chunks, start_chunk_idx, suffix_ids
+            )
+            if rels is not None and not any(r.numel() > 0 and float(r.max().item()) > 1e-3 for r in rels):
+                rels = None
+
         repaired_total = 0
         all_bridge_results = []
         all_token_ids = []
         all_global_pos = []
         all_canon_pos = []
         all_bridge_alphas = []
-        gqa = self.num_heads // self.num_kv_heads
+        per_chunk_slices: List[Tuple[int, List[int], int, int]] = []
 
-        for chunk_idx in range(1, len(chunks)):
+        if rels is not None:
+            chunk_scores: List[torch.Tensor] = []
+            chunk_alphas: List[torch.Tensor] = []
+            total_len = 0
+            for idx_rel, chunk_idx in enumerate(range(start_chunk_idx, len(chunks))):
+                target_chunk = chunks[chunk_idx]
+                target_start = chunk_starts[chunk_idx]
+
+                k_prior_list = layer1_ks[:chunk_idx]
+                prior_segments = []
+                seg_off = 0
+                for p_idx in range(chunk_idx):
+                    seg_len = k_prior_list[p_idx].shape[1]
+                    prior_segments.append((seg_off, seg_off + seg_len, target_start - chunk_starts[p_idx]))
+                    seg_off += seg_len
+
+                k_prior = torch.cat(k_prior_list, dim=1)
+                q_true = target_chunk.get_layer1_q(device=self.device)
+                if q_true is not None:
+                    q_probe = q_true
+                else:
+                    k_t = layer1_ks[chunk_idx]
+                    q_probe = k_t.repeat_interleave(gqa, dim=0) if k_t.shape[0] != self.num_heads else k_t
+                lse_local = target_chunk.get_layer1_lse(device=self.device)
+
+                alpha = compute_lse_perturbation(
+                    q_probe,
+                    k_prior,
+                    lse_local,
+                    scale=self.sm_scale,
+                    prior_segments=prior_segments,
+                    base=self.rope_base,
+                    inv_freq=self.inv_freq,
+                )
+                rel = rels[idx_rel]
+                score = alpha + 4.0 * rel
+                if score.numel() > 0:
+                    score[0] = max(float(score[0].item()), float(alpha.max().item()) + 0.5)
+                chunk_alphas.append(alpha)
+                chunk_scores.append(score)
+                total_len += target_chunk.length
+
+            if total_len > 0:
+                all_scores = torch.cat(chunk_scores, dim=0)
+                budget = max(len(chunks) - start_chunk_idx, int(round(total_len * k_pct)))
+                budget = min(budget, total_len)
+                _, top_flat = torch.topk(all_scores, k=budget, largest=True, sorted=False)
+                selected_mask = torch.zeros(total_len, dtype=torch.bool, device=self.device)
+                selected_mask[top_flat] = True
+
+                flat_off = 0
+                for idx_rel, chunk_idx in enumerate(range(start_chunk_idx, len(chunks))):
+                    target_chunk = chunks[chunk_idx]
+                    target_start = chunk_starts[chunk_idx]
+                    cmask = selected_mask[flat_off : flat_off + target_chunk.length]
+                    flat_off += target_chunk.length
+                    b_local = torch.nonzero(cmask, as_tuple=False).view(-1)
+                    b_global = b_local + target_start
+                    n_sel = int(b_local.numel())
+                    alpha = chunk_alphas[idx_rel]
+
+                    all_bridge_results.append(
+                        BridgeSelectionResult(
+                            bridge_indices=b_local,
+                            global_bridge_indices=b_global,
+                            alpha_scores=alpha,
+                            top_k_percent=(n_sel / float(target_chunk.length)) if target_chunk.length > 0 else 0.0,
+                            num_bridge_tokens=n_sel,
+                            chunk_length=target_chunk.length,
+                        )
+                    )
+                    s_off = repaired_total
+                    repaired_total += n_sel
+                    if n_sel > 0:
+                        all_token_ids.append(target_chunk.token_ids.to(self.device)[b_local])
+                        all_global_pos.append(b_global)
+                        all_canon_pos.append(self._num_sink + b_local)
+                        all_bridge_alphas.append(alpha[b_local])
+                        per_chunk_slices.append((chunk_idx, b_global.tolist(), s_off, repaired_total))
+                    else:
+                        per_chunk_slices.append((chunk_idx, [], s_off, repaired_total))
+
+            return (
+                repaired_total,
+                all_bridge_results,
+                all_token_ids,
+                all_global_pos,
+                all_canon_pos,
+                all_bridge_alphas,
+                per_chunk_slices,
+            )
+
+        for chunk_idx in range(start_chunk_idx, len(chunks)):
             target_chunk = chunks[chunk_idx]
             target_start = chunk_starts[chunk_idx]
 
-            k_prior_list = []
+            k_prior_list = layer1_ks[:chunk_idx]
             prior_segments = []
             seg_off = 0
             for p_idx in range(chunk_idx):
-                prior_c = chunks[p_idx]
-                k_p = prior_c.get_layer1_k(device=self.device)
-                k_prior_list.append(k_p)
-                seg_len = k_p.shape[1]
-                # Exact relative RoPE shift: G_target - G_prior
+                seg_len = k_prior_list[p_idx].shape[1]
                 prior_segments.append((seg_off, seg_off + seg_len, target_start - chunk_starts[p_idx]))
                 seg_off += seg_len
 
@@ -601,7 +928,7 @@ class DAGKVEngine(ABC):
             if q_true is not None:
                 q_probe = q_true
             else:
-                k_t = target_chunk.get_layer1_k(device=self.device)
+                k_t = layer1_ks[chunk_idx]
                 q_probe = k_t.repeat_interleave(gqa, dim=0) if k_t.shape[0] != self.num_heads else k_t
             lse_local = target_chunk.get_layer1_lse(device=self.device)
 
@@ -619,8 +946,8 @@ class DAGKVEngine(ABC):
             )
 
             all_bridge_results.append(selection)
+            s_off = repaired_total
             repaired_total += selection.num_bridge_tokens
-
             if selection.num_bridge_tokens > 0:
                 b_local = selection.bridge_indices.to(self.device)
                 b_global = selection.global_bridge_indices.to(self.device)
@@ -628,29 +955,78 @@ class DAGKVEngine(ABC):
                 all_global_pos.append(b_global)
                 all_canon_pos.append(self._num_sink + b_local)
                 all_bridge_alphas.append(selection.alpha_scores.to(self.device)[b_local])
+                per_chunk_slices.append((chunk_idx, b_global.tolist(), s_off, repaired_total))
+            else:
+                per_chunk_slices.append((chunk_idx, [], s_off, repaired_total))
+
+        return (
+            repaired_total,
+            all_bridge_results,
+            all_token_ids,
+            all_global_pos,
+            all_canon_pos,
+            all_bridge_alphas,
+            per_chunk_slices,
+        )
+
+    @torch.inference_mode()
+    def repair_bridge_tokens(
+        self,
+        table: OffsetBlockTable,
+        chunks: List[CanonicalChunk],
+        top_k_percent: Optional[float] = None,
+        strategy: Optional[str] = None,
+        pyramid_schedule: Optional[List[Tuple[int, float]]] = None,
+    ) -> Dict:
+        """Executes exact RoPE-aware Layer-1 LSE Probe and sparse micro-prefill repair.
+
+        Features O(1) Hybrid Prefix-Chain Bypass (reusing compact repaired bridge deltas
+        across repeated leading chunk prefixes in <0.5 ms), batched CoW shadow allocation,
+        tiled BLOCK_M=16 quantized attention, and optional mid-depth pyramid pruning.
+        """
+        k_pct = top_k_percent if top_k_percent is not None else self.bridge_top_k
+        if len(chunks) <= 1 or k_pct <= 0.0:
+            return {"num_repaired": 0, "prefix_bypass_chunks": len(chunks), "prefix_bypass_hit": True, "bridge_results": []}
+
+        matched_chunks, restored_toks = self._apply_cached_prefix_deltas(
+            table, chunks, k_pct, strategy, pyramid_schedule
+        )
+        if matched_chunks >= len(chunks):
+            return {
+                "num_repaired": restored_toks,
+                "num_recomputed": 0,
+                "prefix_bypass_chunks": matched_chunks,
+                "prefix_bypass_hit": True,
+                "bridge_results": [],
+            }
+
+        (
+            repaired_total,
+            all_bridge_results,
+            all_token_ids,
+            all_global_pos,
+            all_canon_pos,
+            all_bridge_alphas,
+            per_chunk_slices,
+        ) = self._probe_bridge_tokens(chunks, matched_chunks, k_pct, strategy)
 
         if repaired_total == 0:
-            return {"num_repaired": 0, "bridge_results": all_bridge_results}
+            return {
+                "num_repaired": restored_toks,
+                "num_recomputed": 0,
+                "prefix_bypass_chunks": matched_chunks,
+                "prefix_bypass_hit": False,
+                "bridge_results": all_bridge_results,
+            }
 
         cat_token_ids = torch.cat(all_token_ids, dim=0)
         cat_global_pos = torch.cat(all_global_pos, dim=0)
         cat_canon_pos = torch.cat(all_canon_pos, dim=0)
         cat_alphas = torch.cat(all_bridge_alphas, dim=0)
 
-        phys_ids_list = []
-        slot_offs_list = []
-        for g_i in cat_global_pos.tolist():
-            cum = 0
-            for l_b_idx, b in enumerate(table.blocks):
-                if cum <= g_i < cum + b.valid_tokens:
-                    p_id = self.block_manager.create_cow_shadow_block(table, l_b_idx)
-                    phys_ids_list.append(p_id)
-                    slot_offs_list.append(g_i - cum)
-                    break
-                cum += b.valid_tokens
-
-        bridge_phys_ids = torch.tensor(phys_ids_list, dtype=torch.long, device=self.device)
-        bridge_slot_offs = torch.tensor(slot_offs_list, dtype=torch.long, device=self.device)
+        bridge_phys_ids, bridge_slot_offs = self._map_global_pos_to_cow_slots(table, cat_global_pos.tolist())
+        orig_phys_ids = bridge_phys_ids
+        orig_slot_offs = bridge_slot_offs
 
         block_tables_2d = table.get_physical_indices(device=self.device).unsqueeze(0)
         offset_tables_2d = table.get_deltas(device=self.device).unsqueeze(0)
@@ -675,7 +1051,6 @@ class DAGKVEngine(ABC):
         bridge_h = self.embed_tokens(cat_token_ids)
 
         for l_idx, layer in enumerate(self.get_layers()):
-            # Optional Pyramid Pruning at specified depth checkpoints (e.g., 4% -> 1.5%)
             if l_idx in active_schedule and n_b > 1:
                 keep_ratio = float(active_schedule[l_idx])
                 new_k = max(1, min(n_b, int(round(n_b * keep_ratio))))
@@ -696,8 +1071,8 @@ class DAGKVEngine(ABC):
             res = bridge_h
             h_norm = self.get_input_layernorm(layer, bridge_h)
             q, k, v = self.compute_qkv(layer, h_norm.unsqueeze(0), batch_size=1)
-            q = q.squeeze(0)  # (H, n_b, D)
-            k = k.squeeze(0)  # (KVH, n_b, D)
+            q = q.squeeze(0)
+            k = k.squeeze(0)
             v = v.squeeze(0)
 
             q_rot = (q * cos_q) + (rotate_half(q) * sin_q)
@@ -729,13 +1104,246 @@ class DAGKVEngine(ABC):
             out_b = out_b.squeeze(0).transpose(0, 1).reshape(n_b, -1)
             bridge_h = self.apply_attn_output_and_mlp(layer, res, out_b)
 
+        self._store_prefix_deltas(
+            chunks, per_chunk_slices, orig_phys_ids, orig_slot_offs, k_pct, strategy, pyramid_schedule
+        )
+
         last_hidden = self.get_final_norm(bridge_h[-1:, :])
         last_logits = self.get_lm_head(last_hidden).squeeze(0)
 
         return {
-            "num_repaired": repaired_total,
+            "num_repaired": restored_toks + repaired_total,
+            "num_recomputed": repaired_total,
+            "prefix_bypass_chunks": matched_chunks,
+            "prefix_bypass_hit": False,
             "bridge_results": all_bridge_results,
             "last_logits": last_logits,
+        }
+
+    @torch.inference_mode()
+    def repair_and_prefill_suffix(
+        self,
+        table: OffsetBlockTable,
+        chunks: List[CanonicalChunk],
+        token_ids: List[int],
+        start_pos: Optional[int] = None,
+        top_k_percent: Optional[float] = None,
+        strategy: Optional[str] = None,
+        pyramid_schedule: Optional[List[Tuple[int, float]]] = None,
+        return_all_logits: bool = False,
+        query_guided: Optional[bool] = None,
+    ) -> Tuple[torch.Tensor, Dict]:
+        """Fused single-pass Bridge Repair + Multi-Token Suffix Prefill.
+
+        Executes BOTH bridge token repair and user prompt suffix prefill in ONE single
+        L-layer transformer pass (cutting model weight HBM reads by 2x vs. running
+        `repair_bridge_tokens` + `append_and_prefill_tokens` separately), while
+        leveraging Query-Guided Global LSE allocation and coverage-aware O(1) Hybrid
+        Prefix-Chain Bypass whenever leading chunks match. Mathematically equivalent to
+        sequential repair followed by suffix prefill because causal masking isolates
+        bridge positions (< start_pos) from suffix positions (>= start_pos).
+        """
+        q_len = len(token_ids)
+        if q_len == 0:
+            raise ValueError("token_ids must be non-empty")
+
+        if start_pos is None:
+            start_pos = sum(b.valid_tokens for b in table.blocks)
+
+        k_pct = top_k_percent if top_k_percent is not None else self.bridge_top_k
+        matched_chunks = len(chunks)
+        restored_toks = 0
+        all_bridge_results = []
+        repaired_total = 0
+
+        if len(chunks) > 1 and k_pct > 0.0:
+            use_qg = (query_guided if query_guided is not None else self.enable_query_guided_bridge) and 0.0 < k_pct < 1.0
+            rels_all: Optional[List[torch.Tensor]] = None
+            req_gpos: Optional[Dict[int, List[int]]] = None
+            if use_qg:
+                rels_all = self._compute_suffix_query_relevance(chunks, 1, token_ids)
+                if rels_all is not None and any(r.numel() > 0 and float(r.max().item()) > 1e-3 for r in rels_all):
+                    sink_off = self._num_sink if self._sink_phys_block is not None else 0
+                    cur_off = sink_off + chunks[0].length
+                    req_gpos = {}
+                    for idx_rel, r in enumerate(rels_all):
+                        ci = idx_rel + 1
+                        hot = torch.nonzero(r > 0.35, as_tuple=False).view(-1)
+                        if hot.numel() > 0:
+                            req_gpos[ci] = (hot + cur_off).tolist()
+                        cur_off += chunks[ci].length
+                else:
+                    rels_all = None
+
+            matched_chunks, restored_toks = self._apply_cached_prefix_deltas(
+                table, chunks, k_pct, strategy, pyramid_schedule, required_gpos_per_chunk=req_gpos
+            )
+            if matched_chunks < len(chunks):
+                sub_rels = rels_all[matched_chunks - 1 :] if rels_all is not None else None
+                (
+                    repaired_total,
+                    all_bridge_results,
+                    all_token_ids,
+                    all_global_pos,
+                    all_canon_pos,
+                    all_bridge_alphas,
+                    per_chunk_slices,
+                ) = self._probe_bridge_tokens(
+                    chunks,
+                    matched_chunks,
+                    k_pct,
+                    strategy,
+                    suffix_ids=token_ids,
+                    query_guided=use_qg,
+                    precomputed_rels=sub_rels,
+                )
+
+        # Fast path: 100% prefix hit (or single chunk / zero bridge tokens) -> pure suffix prefill!
+        if repaired_total == 0:
+            logits = self.append_and_prefill_tokens(
+                table, token_ids, start_pos=start_pos, return_all_logits=return_all_logits
+            )
+            return logits, {
+                "num_repaired": restored_toks,
+                "num_recomputed": 0,
+                "prefix_bypass_chunks": matched_chunks,
+                "prefix_bypass_hit": (len(chunks) > 1 and matched_chunks >= len(chunks)),
+                "fused_pass": False,
+                "bridge_results": all_bridge_results,
+            }
+
+        cat_bridge_ids = torch.cat(all_token_ids, dim=0)
+        cat_bridge_gpos = torch.cat(all_global_pos, dim=0)
+        cat_bridge_cpos = torch.cat(all_canon_pos, dim=0)
+        cat_alphas = torch.cat(all_bridge_alphas, dim=0)
+
+        bridge_phys_ids, bridge_slot_offs = self._map_global_pos_to_cow_slots(table, cat_bridge_gpos.tolist())
+        orig_bridge_phys = bridge_phys_ids
+        orig_bridge_slots = bridge_slot_offs
+
+        # Allocate tail shadow slots for suffix tokens on the same block table
+        suf_phys_list: List[int] = []
+        suf_slot_list: List[int] = []
+        for _ in range(q_len):
+            if (
+                len(table.blocks) == 0
+                or table.blocks[-1].valid_tokens == self.block_size
+                or not table.blocks[-1].is_cow_shadow
+                or table.blocks[-1].delta != 0
+            ):
+                p = self.block_manager.allocate_block(is_canonical=False)
+                table.append_block(physical_idx=p, delta=0, valid_tokens=1, is_cow_shadow=True)
+                slot_in_blk = 0
+            else:
+                last_blk = table.blocks[-1]
+                p = last_blk.physical_idx
+                slot_in_blk = last_blk.valid_tokens
+                last_blk.valid_tokens += 1
+            suf_phys_list.append(p)
+            suf_slot_list.append(slot_in_blk)
+
+        suf_ids_t = torch.tensor(token_ids, dtype=torch.long, device=self.device)
+        suf_pos_t = torch.arange(start_pos, start_pos + q_len, dtype=torch.long, device=self.device)
+        suf_phys_t = torch.tensor(suf_phys_list, dtype=torch.long, device=self.device)
+        suf_slots_t = torch.tensor(suf_slot_list, dtype=torch.long, device=self.device)
+
+        n_b = cat_bridge_ids.shape[0]
+        combined_ids = torch.cat([cat_bridge_ids, suf_ids_t], dim=0)
+        q_pos_all = torch.cat([cat_bridge_gpos, suf_pos_t], dim=0)
+        k_pos_all = torch.cat([cat_bridge_cpos, suf_pos_t], dim=0)
+        phys_all = torch.cat([bridge_phys_ids, suf_phys_t], dim=0)
+        slots_all = torch.cat([bridge_slot_offs, suf_slots_t], dim=0)
+
+        bt = table.get_physical_indices(device=self.device).unsqueeze(0)
+        ot = table.get_deltas(device=self.device).unsqueeze(0)
+        bs = table.get_block_starts(device=self.device).unsqueeze(0)
+        vl = table.get_valid_tokens(device=self.device).unsqueeze(0)
+        q_pos_2d = q_pos_all.to(torch.int32).unsqueeze(0)
+
+        scale_r = self.rope_attention_scaling
+        ang_q = q_pos_all.to(torch.float32).unsqueeze(-1) * self.inv_freq.unsqueeze(0)
+        ang_q = torch.cat([ang_q, ang_q], dim=-1)
+        cos_q = (torch.cos(ang_q) * scale_r).to(self.dtype).view(1, 1, -1, self.head_dim)
+        sin_q = (torch.sin(ang_q) * scale_r).to(self.dtype).view(1, 1, -1, self.head_dim)
+
+        ang_k = k_pos_all.to(torch.float32).unsqueeze(-1) * self.inv_freq.unsqueeze(0)
+        ang_k = torch.cat([ang_k, ang_k], dim=-1)
+        cos_k = (torch.cos(ang_k) * scale_r).to(self.dtype).view(1, 1, -1, self.head_dim)
+        sin_k = (torch.sin(ang_k) * scale_r).to(self.dtype).view(1, 1, -1, self.head_dim)
+
+        active_schedule = dict(pyramid_schedule if pyramid_schedule is not None else (self.pyramid_schedule or []))
+        h = self.embed_tokens(combined_ids).unsqueeze(0)  # (1, n_b + q_len, hidden)
+
+        for l_idx, layer in enumerate(self.get_layers()):
+            # Optional pyramid pruning applies ONLY to bridge tokens; all q_len suffix tokens stay intact
+            if l_idx in active_schedule and n_b > 1:
+                keep_ratio = float(active_schedule[l_idx])
+                new_k = max(1, min(n_b, int(round(n_b * keep_ratio))))
+                if new_k < n_b:
+                    _, top_idx = torch.topk(cat_alphas, k=new_k, largest=True, sorted=False)
+                    keep_b, _ = torch.sort(top_idx)
+                    suf_tail = torch.arange(n_b, n_b + q_len, dtype=torch.long, device=self.device)
+                    keep_all = torch.cat([keep_b, suf_tail], dim=0)
+                    h = h[:, keep_all, :]
+                    phys_all = phys_all[keep_all]
+                    slots_all = slots_all[keep_all]
+                    q_pos_2d = q_pos_2d[:, keep_all].contiguous()
+                    cos_q = cos_q[:, :, keep_all, :]
+                    sin_q = sin_q[:, :, keep_all, :]
+                    cos_k = cos_k[:, :, keep_all, :]
+                    sin_k = sin_k[:, :, keep_all, :]
+                    cat_alphas = cat_alphas[keep_b]
+                    n_b = new_k
+
+            res = h
+            h_norm = self.get_input_layernorm(layer, h)
+            q, k, v = self.compute_qkv(layer, h_norm, batch_size=1)  # (1, H/KVH, T, D)
+
+            q_rot = (q * cos_q) + (rotate_half(q) * sin_q)
+            k_rot = (k * cos_k) + (rotate_half(k) * sin_k)
+
+            k_write = k_rot.squeeze(0).transpose(0, 1).contiguous()
+            v_write = v.squeeze(0).transpose(0, 1).contiguous()
+            k_scales_l, v_scales_l = self._write_layer_kv_slots(l_idx, k_write, v_write, phys_all, slots_all)
+
+            attn_out = adjoint_prefill_attention(
+                q=q_rot,
+                q_positions=q_pos_2d,
+                k_pool=self.block_manager.k_pool[:, l_idx],
+                v_pool=self.block_manager.v_pool[:, l_idx],
+                block_tables=bt,
+                offset_tables=ot,
+                sm_scale=self.sm_scale,
+                base=self.rope_base,
+                block_start_tables=bs,
+                valid_lens_tables=vl,
+                k_scales=k_scales_l,
+                v_scales=v_scales_l,
+                attn_logit_softcapping=self._get_attn_logit_softcapping(l_idx),
+                sliding_window=self._get_sliding_window(l_idx),
+                inv_freq=self.inv_freq,
+            )
+            attn_out = attn_out.transpose(1, 2).reshape(1, n_b + q_len, -1)
+            h = self.apply_attn_output_and_mlp(layer, res, attn_out)
+
+        self._store_prefix_deltas(
+            chunks, per_chunk_slices, orig_bridge_phys, orig_bridge_slots, k_pct, strategy, pyramid_schedule
+        )
+
+        if return_all_logits:
+            final_norm = self.get_final_norm(h[:, -q_len:, :])
+            logits = self.get_lm_head(final_norm).squeeze(0)
+        else:
+            final_norm = self.get_final_norm(h[:, -1:, :])
+            logits = self.get_lm_head(final_norm).squeeze(0).squeeze(0)
+
+        return logits, {
+            "num_repaired": restored_toks + repaired_total,
+            "num_recomputed": repaired_total,
+            "prefix_bypass_chunks": matched_chunks,
+            "prefix_bypass_hit": False,
+            "fused_pass": True,
+            "bridge_results": all_bridge_results,
         }
 
     # --- Batched Adjoint Prefill for Multi-Token Suffixes & Speculative Verification ---
@@ -767,6 +1375,7 @@ class DAGKVEngine(ABC):
                 len(table.blocks) == 0
                 or table.blocks[-1].valid_tokens == self.block_size
                 or not table.blocks[-1].is_cow_shadow
+                or table.blocks[-1].delta != 0
             ):
                 p = self.block_manager.allocate_block(is_canonical=False)
                 table.append_block(physical_idx=p, delta=0, valid_tokens=1, is_cow_shadow=True)
@@ -836,6 +1445,137 @@ class DAGKVEngine(ABC):
 
         final_norm = self.get_final_norm(h[:, -1:, :])
         return self.get_lm_head(final_norm).squeeze(0).squeeze(0)  # (vocab_size,)
+
+    @torch.inference_mode()
+    def batched_append_and_prefill_tokens(
+        self,
+        tables: List[OffsetBlockTable],
+        token_id_lists: List[List[int]],
+        start_positions: List[int],
+    ) -> torch.Tensor:
+        """Executes ONE batched ragged multi-request Adjoint Prefill across B sequences.
+
+        Shares all L layers of model-weight HBM reads across the entire admitted batch
+        instead of running B serial suffix prefills. Trailing padded query slots carry
+        `q_pos = -1` and are masked cleanly inside `adjoint_prefill_attention`.
+
+        Returns:
+            Final-token logits tensor of shape `(B, vocab_size)`.
+        """
+        B = len(tables)
+        if B == 0:
+            raise ValueError("tables must be non-empty")
+        if B == 1:
+            return self.append_and_prefill_tokens(
+                tables[0], token_id_lists[0], start_pos=start_positions[0], return_all_logits=False
+            ).unsqueeze(0)
+
+        q_lens = [len(ids) for ids in token_id_lists]
+        if any(ql <= 0 for ql in q_lens):
+            raise ValueError("All token_id_lists must be non-empty")
+        max_q = max(q_lens)
+        dev = self.device
+
+        # Allocate exact tail shadow blocks for each sequence and record flat scatter coords
+        flat_b: List[int] = []
+        flat_q: List[int] = []
+        flat_phys: List[int] = []
+        flat_slots: List[int] = []
+
+        inp = torch.zeros((B, max_q), dtype=torch.long, device=dev)
+        q_pos = torch.full((B, max_q), -1, dtype=torch.int32, device=dev)
+        pos_f = torch.zeros((B, max_q), dtype=torch.float32, device=dev)
+
+        for i, (table, ids, s_pos) in enumerate(zip(tables, token_id_lists, start_positions)):
+            ql = len(ids)
+            inp[i, :ql] = torch.tensor(ids, dtype=torch.long, device=dev)
+            pos_seq = torch.arange(s_pos, s_pos + ql, dtype=torch.int32, device=dev)
+            q_pos[i, :ql] = pos_seq
+            pos_f[i, :ql] = pos_seq.to(torch.float32)
+
+            for q_off in range(ql):
+                if (
+                    len(table.blocks) == 0
+                    or table.blocks[-1].valid_tokens == self.block_size
+                    or not table.blocks[-1].is_cow_shadow
+                    or table.blocks[-1].delta != 0
+                ):
+                    p = self.block_manager.allocate_block(is_canonical=False)
+                    table.append_block(physical_idx=p, delta=0, valid_tokens=1, is_cow_shadow=True)
+                    slot_in_blk = 0
+                else:
+                    last_blk = table.blocks[-1]
+                    p = last_blk.physical_idx
+                    slot_in_blk = last_blk.valid_tokens
+                    last_blk.valid_tokens += 1
+                flat_b.append(i)
+                flat_q.append(q_off)
+                flat_phys.append(p)
+                flat_slots.append(slot_in_blk)
+
+        max_blks = max(len(t.blocks) for t in tables)
+        bt = torch.zeros((B, max_blks), dtype=torch.int32, device=dev)
+        ot = torch.zeros((B, max_blks), dtype=torch.int32, device=dev)
+        bs = torch.zeros((B, max_blks), dtype=torch.int32, device=dev)
+        vl = torch.zeros((B, max_blks), dtype=torch.int32, device=dev)
+        for i, t in enumerate(tables):
+            n_b = len(t.blocks)
+            bt[i, :n_b] = t.get_physical_indices(device=dev)
+            ot[i, :n_b] = t.get_deltas(device=dev)
+            bs[i, :n_b] = t.get_block_starts(device=dev)
+            vl[i, :n_b] = t.get_valid_tokens(device=dev)
+
+        ang = pos_f.unsqueeze(-1) * self.inv_freq.view(1, 1, -1)  # (B, max_q, D/2)
+        ang = torch.cat([ang, ang], dim=-1)  # (B, max_q, D)
+        scale_r = self.rope_attention_scaling
+        cos = (torch.cos(ang) * scale_r).to(self.dtype).unsqueeze(1)  # (B, 1, max_q, D)
+        sin = (torch.sin(ang) * scale_r).to(self.dtype).unsqueeze(1)
+
+        fb_t = torch.tensor(flat_b, dtype=torch.long, device=dev)
+        fq_t = torch.tensor(flat_q, dtype=torch.long, device=dev)
+        phys_t = torch.tensor(flat_phys, dtype=torch.long, device=dev)
+        slots_t = torch.tensor(flat_slots, dtype=torch.long, device=dev)
+
+        h = self.embed_tokens(inp)  # (B, max_q, hidden)
+
+        for l_idx, layer in enumerate(self.get_layers()):
+            res = h
+            h_norm = self.get_input_layernorm(layer, h)
+            q, k, v = self.compute_qkv(layer, h_norm, batch_size=B)  # (B, H/KVH, max_q, D)
+
+            q_rot = (q * cos) + (rotate_half(q) * sin)
+            k_rot = (k * cos) + (rotate_half(k) * sin)
+
+            # Gather ONLY real (non-padded) token KV slots across the ragged batch
+            k_write = k_rot[fb_t, :, fq_t, :].contiguous()  # (sum_q, KVH, D)
+            v_write = v[fb_t, :, fq_t, :].contiguous()
+            k_scales_l, v_scales_l = self._write_layer_kv_slots(l_idx, k_write, v_write, phys_t, slots_t)
+
+            attn_out = adjoint_prefill_attention(
+                q=q_rot,
+                q_positions=q_pos,
+                k_pool=self.block_manager.k_pool[:, l_idx],
+                v_pool=self.block_manager.v_pool[:, l_idx],
+                block_tables=bt,
+                offset_tables=ot,
+                sm_scale=self.sm_scale,
+                base=self.rope_base,
+                block_start_tables=bs,
+                valid_lens_tables=vl,
+                k_scales=k_scales_l,
+                v_scales=v_scales_l,
+                attn_logit_softcapping=self._get_attn_logit_softcapping(l_idx),
+                sliding_window=self._get_sliding_window(l_idx),
+                inv_freq=self.inv_freq,
+            )
+            attn_out = attn_out.transpose(1, 2).reshape(B, max_q, -1)
+            h = self.apply_attn_output_and_mlp(layer, res, attn_out)
+
+        last_idx = torch.tensor([ql - 1 for ql in q_lens], dtype=torch.long, device=dev)
+        batch_idx = torch.arange(B, dtype=torch.long, device=dev)
+        last_h = h[batch_idx, last_idx, :].unsqueeze(1)  # (B, 1, hidden)
+        final_norm = self.get_final_norm(last_h)
+        return self.get_lm_head(final_norm).squeeze(1)  # (B, vocab_size)
 
     def _rollback_tail_tokens(self, table: OffsetBlockTable, num_tokens_to_drop: int) -> None:
         """Reclaims `num_tokens_to_drop` trailing tokens from shadow blocks (for speculative rollback)."""
@@ -1005,6 +1745,7 @@ class DAGKVEngine(ABC):
                 len(table.blocks) == 0
                 or table.blocks[-1].valid_tokens == self.block_size
                 or not table.blocks[-1].is_cow_shadow
+                or table.blocks[-1].delta != 0
             ):
                 p = self.block_manager.allocate_block(is_canonical=False)
                 table.append_block(physical_idx=p, delta=0, valid_tokens=1, is_cow_shadow=True)
@@ -1068,19 +1809,19 @@ class DAGKVEngine(ABC):
         seq_id = f"gen_{uuid.uuid4().hex[:8]}"
         table, doc_tokens = self.assemble_prompt_dag(chunks, seq_id=seq_id)
         try:
-            self.repair_bridge_tokens(table, chunks)
-
             suffix_ids = self.tokenizer.encode(prompt_suffix, add_special_tokens=False) if prompt_suffix else []
             cur_pos = len(doc_tokens)
             logits = None
 
             if len(suffix_ids) > 1:
-                logits = self.append_and_prefill_tokens(table, suffix_ids, start_pos=cur_pos)
+                logits, _ = self.repair_and_prefill_suffix(table, chunks, suffix_ids, start_pos=cur_pos)
                 cur_pos += len(suffix_ids)
             elif len(suffix_ids) == 1:
+                self.repair_bridge_tokens(table, chunks)
                 logits = self.append_and_decode(table, token_id=suffix_ids[0], current_pos=cur_pos)
                 cur_pos += 1
             else:
+                self.repair_bridge_tokens(table, chunks)
                 last_tok = doc_tokens[-1] if doc_tokens else 0
                 logits = self.append_and_decode(table, token_id=last_tok, current_pos=cur_pos)
                 cur_pos += 1
@@ -1103,3 +1844,33 @@ class DAGKVEngine(ABC):
             return generated_ids, self.tokenizer.decode(generated_ids, skip_special_tokens=True)
         finally:
             self.block_manager.free_sequence(table)
+
+    @torch.inference_mode()
+    def generate_speculative(
+        self,
+        chunks: List[CanonicalChunk],
+        prompt_suffix: str = "",
+        max_new_tokens: int = 64,
+        draft_k: int = 5,
+        max_ngram: int = 4,
+        min_ngram: int = 2,
+        draft_fn=None,
+        top_k_percent: Optional[float] = None,
+    ) -> Dict:
+        """Runs lossless Prompt-Lookup (or custom draft-fn) Speculative Decoding over DAG-KV."""
+        from dag_kv.serving.speculative import SpeculativeDecoder
+
+        decoder = SpeculativeDecoder(
+            engine=self,
+            draft_fn=draft_fn,
+            draft_k=draft_k,
+            max_ngram=max_ngram,
+            min_ngram=min_ngram,
+        )
+        return decoder.generate(
+            chunks=chunks,
+            prompt_suffix=prompt_suffix,
+            max_new_tokens=max_new_tokens,
+            draft_k=draft_k,
+            top_k_percent=top_k_percent,
+        )

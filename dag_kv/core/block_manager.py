@@ -508,7 +508,7 @@ class BlockManager:
         log_block = table.blocks[logical_idx]
         old_phys_id = log_block.physical_idx
 
-        if log_block.is_cow_shadow:
+        if log_block.is_cow_shadow and self.physical_metadata[old_phys_id].ref_count <= 1:
             return old_phys_id
 
         new_phys_id = self.allocate_block(is_canonical=False, chunk_id=None)
@@ -525,6 +525,40 @@ class BlockManager:
         log_block.physical_idx = new_phys_id
         log_block.is_cow_shadow = True
         return new_phys_id
+
+    def create_cow_shadow_blocks_batch(
+        self, table: OffsetBlockTable, logical_indices: List[int]
+    ) -> List[int]:
+        """Batched CoW shadow block materialization using a single vectorized pool copy."""
+        need_alloc: Dict[int, Tuple[int, int]] = {}
+        for l_idx in logical_indices:
+            if l_idx in need_alloc:
+                continue
+            log_block = table.blocks[l_idx]
+            old_pid = log_block.physical_idx
+            if log_block.is_cow_shadow and self.physical_metadata[old_pid].ref_count <= 1:
+                continue
+            new_pid = self.allocate_block(is_canonical=False, chunk_id=None)
+            need_alloc[l_idx] = (old_pid, new_pid)
+
+        if need_alloc:
+            old_ids = [pair[0] for pair in need_alloc.values()]
+            new_ids = [pair[1] for pair in need_alloc.values()]
+            pool_dev = self.k_pool.device
+            old_t = torch.tensor(old_ids, dtype=torch.long, device=pool_dev)
+            new_t = torch.tensor(new_ids, dtype=torch.long, device=pool_dev)
+            self.k_pool[new_t] = self.k_pool[old_t]
+            self.v_pool[new_t] = self.v_pool[old_t]
+            if self.k_scale_pool is not None and self.v_scale_pool is not None:
+                self.k_scale_pool[new_t] = self.k_scale_pool[old_t]
+                self.v_scale_pool[new_t] = self.v_scale_pool[old_t]
+
+            for l_idx, (old_pid, new_pid) in need_alloc.items():
+                self.free_block(old_pid)
+                table.blocks[l_idx].physical_idx = new_pid
+                table.blocks[l_idx].is_cow_shadow = True
+
+        return [table.blocks[l_idx].physical_idx for l_idx in logical_indices]
 
     def free_sequence(self, table: OffsetBlockTable):
         """Releases all logical block references held by a completed sequence table."""

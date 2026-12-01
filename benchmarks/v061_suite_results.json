@@ -1,0 +1,101 @@
+{
+  "gpu": "NVIDIA GeForce RTX 2080 Ti",
+  "num_gpus": 2,
+  "mlx_available": false,
+  "long_context_gqa_prefill": {
+    "native_fp8_hardware": false,
+    "timings": {
+      "2048": {
+        "fp16": {
+          "q32_36layer_ms": 14.92,
+          "q128_36layer_ms": 53.73
+        },
+        "int8": {
+          "q32_36layer_ms": 19.49,
+          "q128_36layer_ms": 52.01
+        },
+        "k8v4": {
+          "q32_36layer_ms": 18.49,
+          "q128_36layer_ms": 72.16
+        }
+      },
+      "4096": {
+        "fp16": {
+          "q32_36layer_ms": 26.68,
+          "q128_36layer_ms": 92.58
+        },
+        "int8": {
+          "q32_36layer_ms": 19.37,
+          "q128_36layer_ms": 73.17
+        },
+        "k8v4": {
+          "q32_36layer_ms": 25.62,
+          "q128_36layer_ms": 100.85
+        }
+      },
+      "8192": {
+        "fp16": {
+          "q32_36layer_ms": 38.71,
+          "q128_36layer_ms": 152.22
+        },
+        "int8": {
+          "q32_36layer_ms": 39.21,
+          "q128_36layer_ms": 141.63
+        },
+        "k8v4": {
+          "q32_36layer_ms": 49.25,
+          "q128_36layer_ms": 193.91
+        }
+      },
+      "16384": {
+        "fp16": {
+          "q32_36layer_ms": 75.86,
+          "q128_36layer_ms": 294.64
+        },
+        "int8": {
+          "q32_36layer_ms": 75.98,
+          "q128_36layer_ms": 278.97
+        },
+        "k8v4": {
+          "q32_36layer_ms": 96.16,
+          "q128_36layer_ms": 380.7
+        }
+      }
+    }
+  },
+  "speculative_decoding": {
+    "std_total_ms": 873.79,
+    "spec_total_ms": 494.61,
+    "speedup_x": 1.77,
+    "tokens_generated": 48,
+    "draft_proposals": 44,
+    "accepted_draft_tokens": 33,
+    "mean_tokens_per_step": 3.36,
+    "spec_tokens_per_sec": 104.28,
+    "lossless_token_match": true
+  },
+  "batched_ragged_prefill_b4": {
+    "serial_b4_ms": 153.23,
+    "batched_b4_ms": 60.44,
+    "speedup_x": 2.54
+  },
+  "rdma_p2p_transfer": {
+    "transport": "cuda_p2p",
+    "dst_device": "cuda:1",
+    "chunk_mb": 59.38,
+    "transfer_ms": 11.04,
+    "effective_gbps": 5.25,
+    "p2p_direct": false
+  },
+  "async_tier_prefetch": {
+    "two_chunks_nvme_to_gpu_ms": 48.36,
+    "device": "cuda:0",
+    "has_copy_stream": true,
+    "prefetches_submitted": 2,
+    "prefetch_hits": 2,
+    "prefetch_misses": 0,
+    "bytes_transferred": 72688000,
+    "total_dma_ms": 86.32,
+    "inflight": 0
+  }
+}

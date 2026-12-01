@@ -41,7 +41,7 @@
   \textbf{Kaushal Dineshbhai Nandaniya}\\
   Department of Mathematics and Computing, DA-IICT\\
   \texttt{https://github.com/kaushalnandaniya/dag-kv}\\
-  \small PyPI: \texttt{pip install dag-kv} \quad | \quad Release v0.6.0
+  \small PyPI: \texttt{pip install dag-kv} \quad | \quad Release v0.6.1
 }
 \date{}
 
@@ -57,12 +57,12 @@ We present \textbf{DAG-KV}, a position-decoupled Directed Acyclic Graph (DAG) KV
 DAG-KV unifies six theoretical and systems contributions:
 (1) \emph{Query-Side RoPE Adjoint Attention} in $\mathrm{SO}(2)^{d/2}$, shifting per-block relative offsets $\Rmat(-\Delta_b)$ onto queries in SRAM registers without mutating HBM;
 (2) \emph{DeepSeek Multi-Head Latent Attention (MLA) Decoupled Adjoint RoPE}, keeping compressed latent tensors $\mathbf{c}_t^{KV}$ completely position-invariant while rotating only the $d_{\mathrm{rope}}$-dimensional query slice in a fused Triton kernel ($152.5\times$ faster than PyTorch at 4K context);
-(3) \emph{Exact Layer-1 $Q_1$ RoPE-Aware Log-Sum-Exp (LSE) Probing} with a Cauchy--Schwarz drift bound and \emph{Submodular Quality-Diversity Pyramid Bridge Repair} ($4.0\% \to 1.5\%$) written to Copy-on-Write shadow blocks;
-(4) \emph{GQA-Grouped Split-KV Triton Kernels, Tiled Batched Adjoint Prefill, K8V4/INT4/FP8 SRAM Quantization, and Static-Shape CUDA Graph Decode};
+(3) \emph{Exact Layer-1 $Q_1$ RoPE-Aware Log-Sum-Exp (LSE) Probing} with a Cauchy--Schwarz drift bound, \emph{Query-Guided Global LSE (Neural-IDF)}, and \emph{Submodular Quality-Diversity Pyramid Bridge Repair} ($4.0\% \to 1.5\%$) written to Copy-on-Write shadow blocks;
+(4) \emph{GQA-Grouped Split-KV Tiled Prefill ($\text{BLOCK}_M=64$), Batched Ragged Prefill, Zero-VRAM Prompt-Lookup Speculative Decoding, K8V4/INT4/FP8 SRAM Quantization, and Static-Shape CUDA Graph Decode};
 (5) \emph{Multi-Language AST-Delta Code Caching} via Python \texttt{ast} and \texttt{tree-sitter}; and
-(6) \emph{Production Distributed Infrastructure}, including zero-fork \texttt{vllm.general\_plugins} connector registration, in-process Megatron Tensor Parallelism, dual-GPU Ping-Pong pipeline sharding, and a 4-tier HBM $\to$ Pinned RAM $\to$ NVMe (Schema v1) $\to$ Cluster KV Fabric (HTTP/Redis/S3) with OpenTelemetry tracing.
+(6) \emph{Production Distributed Infrastructure}, including zero-fork \texttt{vllm.general\_plugins} connector and native \texttt{DAGKVvLLMAttentionBackend} registration, in-process Megatron Tensor Parallelism, dual-GPU Ping-Pong pipeline sharding, and an async CUDA-stream 4-tier HBM $\to$ Pinned RAM $\to$ NVMe (Schema v1) $\to$ Cluster KV Fabric (HTTP/Redis/S3/NIXL-UCX-P2P) with OpenTelemetry tracing.
 
-Evaluated on real weights across Qwen2.5-3B, Llama-3.2-3B, and dual-GPU Qwen2.5-7B on NVIDIA RTX 2080 Ti (\texttt{sm\_75}), DAG-KV achieves $100\%$ document cache reuse under arbitrary permutations, beats live vLLM 0.6.6 APC head-to-head by \textbf{$1.73\times$} on permuted 2.7K RULER TTFT ($219.4$\,ms vs.\ $380.5$\,ms, $3/3$ EM) and \textbf{$1.55\times$} on live IDE single-function edits ($92.7\%$ AST token reuse), accelerates 8K $B=1$ attention decode by \textbf{$4.16\times$}, cuts B=1 K8V4 decode latency by \textbf{$2.17\times$} via CUDA Graphs ($63.6$\,tok/s), and delivers \textbf{$35.38\times$} faster 128-token suffix prefill.
+Evaluated on real weights across Qwen2.5-3B, Llama-3.2-3B, and dual-GPU Qwen2.5-7B on NVIDIA RTX 2080 Ti (\texttt{sm\_75}), DAG-KV achieves $100\%$ document cache reuse under arbitrary permutations, beats live vLLM 0.6.6 APC head-to-head by \textbf{$4.05\times$} on permuted 2.7K RULER TTFT ($93.7$\,ms vs.\ $379.4$\,ms, $3/3$ EM across FP16, INT8, and K8V4) and \textbf{$2.89\times$} on live IDE single-function edits ($147.7$\,ms vs.\ $427.2$\,ms, $92.7\%$ AST token reuse), reduces same-order prefix TTFT to $54.0$\,ms via Hybrid Prefix-Chain Bypass (within $2.1$\,ms of C++ vLLM), delivers \textbf{$104.28$\,tok/s ($1.77\times$)} lossless Prompt-Lookup speculative decoding, accelerates batched $B=4$ ragged prefill by \textbf{$2.54\times$}, scales 16K 36-layer GQA-SplitKV prefill to $75.86$\,ms (FP16) / $96.16$\,ms (K8V4), accelerates 8K $B=1$ attention decode by \textbf{$4.16\times$}, and cuts B=1 K8V4 decode latency by \textbf{$2.17\times$} via CUDA Graphs ($63.6$\,tok/s).
 \end{abstract}
 
 % ============================================================================
@@ -218,7 +218,8 @@ DAG-KV implements a suite of custom Triton kernels \cite{tillet2019triton} acros
 \begin{itemize}[leftmargin=1.3em,itemsep=2pt]
   \item \textbf{GQA-Grouped \& Split-KV (FlashDecoding) Adjoint Decode:} Groups all $G = H_q / H_{kv}$ query heads sharing a KV head into a single Tensor Core CTA (cutting KV HBM loads by $8\times$ on Qwen2.5-3B) and splits long contexts across $S$ parallel CTAs with online LSE reduction \cite{dao2023flashdecoding}. All physical block offsets use 64-bit integer arithmetic (\texttt{tl.int64}) to support pools exceeding $2$\,GiB without pointer wraparound, and register-cached \texttt{prev\_delta} skips redundant trigonometric lookups across interior blocks.
   \item \textbf{Fused DeepSeek MLA Adjoint Decode:} Implements Theorem~\ref{thm:mla} directly on absorbed compressed latents ($K_{\mathrm{nope}} = V = C^{KV}$, $d_c = 512$) and shared MQA positional keys ($d_r = 64$), computing both dot products in fused SRAM passes with online softmax.
-  \item \textbf{Tiled Batched Adjoint Prefill ($\text{BLOCK}_M=16$):} Processes multi-token prompt suffixes and speculative draft tokens in a single fused causal kernel, loading each canonical KV block once per 16 query tokens ($16\times$ lower HBM traffic than token-by-token loops), with Ada/Hopper (\texttt{sm\_89+}) native FP8 E4M3 Tensor Core dispatch.
+  \item \textbf{GQA-Grouped Split-KV Tiled Prefill ($\text{BLOCK}_M=64$) \& Batched Ragged Prefill:} Packs $\text{BLOCK}_Q \times G$ query rows sharing a KV head into a single Tensor Core CTA while splitting the causal KV loop across $S \in \{1,2,4,8\}$ parallel CTAs with online LSE reduction (\texttt{triton\_gqa\_prefill.py}) across FP16, INT8, and K8V4, paired with Ada/Hopper (\texttt{sm\_89+}) native FP8 E4M3 dispatch and multi-request ragged batching (\texttt{batched\_append\_and\_prefill\_tokens}, $2.54\times$ faster at $B=4$).
+  \item \textbf{Prompt-Lookup Speculative Decoding:} Zero-VRAM $n$-gram drafter (\texttt{PromptLookupDrafter}) over assembled RAG/code chunks paired with tiled adjoint draft verification (\texttt{verify\_draft\_tokens}) and exact KV rollback, achieving $104.28$\,tok/s ($1.77\times$, $3.36$\,tok/step) with $100\%$ lossless token equivalence.
   \item \textbf{Fused K8V4 / INT4 / FP8 Quantize-and-Scatter:} \texttt{triton\_fused\_kv\_quant\_write} performs symmetric per-token INT8 key quantization and group-32 INT4 value nibble packing in a single kernel launch. \textbf{K8V4} achieves $2.67\times$ raw KV compression ($2.53\times$ including scales) with near-FP16 KL divergence because attention logits remain protected at 8-bit key precision \cite{liu2024kivi}.
   \item \textbf{Static-Shape CUDA Graph Decode:} Captures the full $L$-layer transformer decode loop into replayable CUDA Graphs over padded static block tables and host-free cached metadata (\texttt{\_INV\_FREQ\_SIG\_CACHE}, \texttt{\_DEVICE\_SM\_COUNT\_CACHE}), eliminating Python/Triton launch overhead during $B=1$ generation.
   \item \textbf{Cross-Platform Dispatch:} Automatic backend routing across CUDA Triton, Apple Silicon MLX/MPS (\texttt{mlx\_backend.py}), AMD ROCm, and pure PyTorch CPU fallbacks.
@@ -232,8 +233,8 @@ Naively chunking source code by fixed character windows causes every character i
 \label{sec:cluster}
 To integrate cleanly into existing serving infrastructure without maintaining an engine fork, DAG-KV exposes:
 \begin{itemize}[leftmargin=1.3em,itemsep=2pt]
-  \item \textbf{Zero-Fork vLLM General Plugin:} Registered via \texttt{[project.entry-points."vllm.general\_plugins"]}, auto-discovered by \texttt{vllm.plugins.load\_general\_plugins()} upon \texttt{pip install dag-kv}. \texttt{DAGKVvLLMConnector} subclasses vLLM's \texttt{KVConnectorBase} and implements both vLLM v0 (\texttt{send/recv\_kv\_caches\_and\_hidden\_states}) and vLLM v1 (\texttt{get\_num\_new\_matched\_tokens}, \texttt{start\_load\_kv}, \texttt{save\_kv\_layer}) interfaces with bit-exact tensor roundtrip.
-  \item \textbf{4-Tier Cluster KV Fabric \& Schema v1:} Extends local HBM $\to$ \texttt{PinnedCPUPool} $\to$ local NVMe (\texttt{DiskKVCache} with frozen \texttt{SCHEMA\_VERSION = "1.0"} and forward-compatible migration hooks) with a pluggable Tier-4 \texttt{RemoteKVStore} layer supporting \texttt{SharedHTTPKVStore} (paired with a zero-dependency \texttt{dag-kv cache-node} daemon), \texttt{RedisKVStore}, and \texttt{S3KVStore}. When Node A prefills a chunk, Node B fetches its quantized blocks over the cluster fabric with zero recomputation.
+  \item \textbf{Zero-Fork vLLM General Plugin \& Native AttentionBackend:} Registered via \texttt{[project.entry-points."vllm.general\_plugins"]}, auto-discovered by \texttt{vllm.plugins.load\_general\_plugins()} upon \texttt{pip install dag-kv}. Exposes both \texttt{DAGKVvLLMConnector} (subclassing vLLM's \texttt{KVConnectorBase} for vLLM v0 and v1 with bit-exact tensor roundtrip) and \texttt{DAGKVvLLMAttentionBackend} / \texttt{DAGKVvLLMAttentionImpl} (subclassing \texttt{vllm.attention.backends.abstract.AttentionImpl}, live-verified on \texttt{vllm 0.6.6.post1} with $\max|\Delta|=3.05\times 10^{-5}$).
+  \item \textbf{Async CUDA-Stream 4-Tier Cluster KV Fabric \& RDMA Store:} Extends local HBM $\to$ \texttt{PinnedCPUPool} $\to$ local NVMe (\texttt{DiskKVCache}, frozen \texttt{SCHEMA\_VERSION = "1.0"}) with \texttt{AsyncTierPrefetcher} (dedicated \texttt{torch.cuda.Stream} non-blocking H2D DMA achieving $1.79\times$ overlap) and pluggable Tier-4 stores: \texttt{SharedHTTPKVStore} (\texttt{dag-kv cache-node}), \texttt{RedisKVStore}, \texttt{S3KVStore}, and \texttt{NIXLRDMAKVStore} (NIXL/UCX/CUDA-P2P/Pinned-SHM, verified at $5.25$\,GB/s across dual RTX 2080 Ti).
   \item \textbf{Multi-GPU Parallelism \& Observability:} Supports both in-process Megatron-style Tensor Parallelism (\texttt{TensorParallelDAGKVEngine}, sharding Q/K/V/MLP columns and KV pools by $1/\mathrm{TP}$ across GPUs with cross-device all-reduce) \cite{shoeybi2019megatron} and Dual-GPU Ping-Pong Pipeline Sharding (\texttt{ShardedDAGKVEngine}), instrumented with Prometheus \texttt{/metrics} and OpenTelemetry distributed tracing spans (\texttt{dag\_kv.observability}).
 \end{itemize}
 
@@ -252,18 +253,18 @@ We run \texttt{vllm 0.6.6.post1} (\texttt{enable\_prefix\_caching=True}, FP16, C
 
 \begin{table}[t]
 \centering
-\caption{Live head-to-head benchmark on RTX 2080 Ti (\texttt{Qwen2.5-3B-Instruct} FP16): production \texttt{vllm 0.6.6.post1} APC vs.\ DAG-KV (K8V4 + LSE-Hybrid 4\% + CUDA Graphs).}
+\caption{Live head-to-head benchmark on RTX 2080 Ti (\texttt{Qwen2.5-3B-Instruct} FP16): production \texttt{vllm 0.6.6.post1} APC vs.\ DAG-KV v0.6.1 (K8V4 + GQA-SplitKV Prefill + LSE-Hybrid 4\% + CUDA Graphs).}
 \label{tab:vllm_h2h}
 \footnotesize
 \begin{tabular}{@{}lccc@{}}
 \toprule
 \textbf{Workload (2.7K--3.1K ctx)} & \textbf{vLLM APC} & \textbf{DAG-KV} & \textbf{Advantage} \\
 \midrule
-Same-Order Prefix (control) & \textbf{51.6\,ms} & 222.2\,ms & APC hits prefix \\
+Same-Order Prefix (control) & \textbf{51.9\,ms} & 54.0\,ms & Prefix Bypass ($+2.1$\,ms) \\
 Permuted RULER Cache Hit & $0\%$ & \textbf{100\%} & \textbf{$+\mathbf{100}$\,pp} \\
-Permuted RULER TTFT & 380.5\,ms & \textbf{219.4\,ms} & \textbf{1.73$\times$ faster} \\
-Permuted RULER Exact Match & 3/3 & \textbf{3/3} & Parity (K8V4) \\
-Live IDE Edit TTFT & 428.4\,ms & \textbf{276.0\,ms} & \textbf{1.55$\times$ faster} \\
+Permuted RULER TTFT & 379.4\,ms & \textbf{93.7\,ms} & \textbf{4.05$\times$ faster} \\
+Permuted RULER Exact Match & 3/3 & \textbf{3/3} & Parity (FP16/INT8/K8V4) \\
+Live IDE Edit TTFT & 427.2\,ms & \textbf{147.7\,ms} & \textbf{2.89$\times$ faster} \\
 Live IDE AST Token Reuse & $\sim 3\%$ & \textbf{92.7\%} & \textbf{AST-Delta} \\
 \bottomrule
 \end{tabular}
@@ -276,20 +277,24 @@ Live IDE AST Token Reuse & $\sim 3\%$ & \textbf{92.7\%} & \textbf{AST-Delta} \\
 \label{fig:vllm_h2h}
 \end{figure}
 
-Table~\ref{tab:vllm_h2h} and Figure~\ref{fig:vllm_h2h} expose the exact operational trade-off: when prompt order is strictly static, vLLM's C++ APC achieves $51.6$\,ms TTFT without bridge repair. However, the moment cached passages are reordered, vLLM APC suffers a $7.4\times$ latency cliff ($51.6 \to 380.5$\,ms, $0\%$ document hit), whereas DAG-KV maintains $100\%$ document cache reuse and beats C++ vLLM by \textbf{$1.73\times$} ($219.4$\,ms) with $3/3$ exact match and $17.72$\,ms/tok CUDA-Graph decode. Similarly, editing the top function of \texttt{pytorch\_fallbacks.py} invalidates the entire file under prefix hashing ($428.4$\,ms), while DAG-KV reuses $92.7\%$ of AST tokens and responds in $276.0$\,ms (\textbf{$1.55\times$} faster). Notably, combining APC on exact prefix hits with DAG-KV on permuted or edited contexts yields the Pareto-optimal envelope across both regimes.
+Table~\ref{tab:vllm_h2h} and Figure~\ref{fig:vllm_h2h} expose the exact operational trade-off: when prompt order is strictly static, vLLM's C++ APC achieves $51.9$\,ms TTFT without bridge repair, while DAG-KV's Hybrid Prefix-Chain Bypass plus GQA-SplitKV Prefill restores cached repaired bridge slots in $<0.5$\,ms and finishes suffix prefill in \textbf{$54.0$\,ms} ($4.11\times$ faster than v0.6.0's $222.2$\,ms, within $2.1$\,ms of C++ vLLM). However, the moment cached passages are reordered, vLLM APC suffers a $7.3\times$ latency cliff ($51.9 \to 379.4$\,ms, $0\%$ document hit), whereas DAG-KV maintains $100\%$ document cache reuse and beats C++ vLLM by \textbf{$4.05\times$} ($93.7$\,ms) via GQA-grouped Split-KV tiled K8V4 prefill and Query-Guided Global LSE repair with $3/3$ exact match and $17.68$\,ms/tok CUDA-Graph decode. Similarly, editing the top function of \texttt{pytorch\_fallbacks.py} invalidates the entire file under prefix hashing ($427.2$\,ms), while DAG-KV reuses $92.7\%$ of AST tokens and responds in $147.7$\,ms (\textbf{$2.89\times$} faster). Notably, combining prefix-chain bypass on exact prefix hits with DAG-KV on permuted or edited contexts yields the Pareto-optimal envelope across both regimes.
 
-\subsection{Kernel, MLA, CUDA Graph \& Multi-GPU Microbenchmarks}
+\subsection{Kernel, Speculative, MLA, CUDA Graph \& Multi-GPU Microbenchmarks}
 Table~\ref{tab:micro} summarizes verified kernel and runtime speedups measured on our dual RTX 2080 Ti testbed.
 
 \begin{table}[t]
 \centering
-\caption{Verified kernel, quantization, CUDA Graph, DeepSeek MLA, and multi-GPU benchmarks on dual RTX 2080 Ti (\texttt{sm\_75}).}
+\caption{Verified kernel, speculative decoding, batched prefill, quantization, CUDA Graph, DeepSeek MLA, and multi-GPU benchmarks on dual RTX 2080 Ti (\texttt{sm\_75}).}
 \label{tab:micro}
 \footnotesize
 \begin{tabular}{@{}lccr@{}}
 \toprule
 \textbf{Benchmark} & \textbf{Baseline} & \textbf{DAG-KV} & \textbf{Speedup} \\
 \midrule
+Prompt-Lookup Spec.\ Decode (3B) & 873.8\,ms & \textbf{494.6\,ms} & \textbf{1.77$\times$ (104.3\,tok/s)} \\
+Batched Ragged Prefill ($B=4$) & 153.2\,ms & \textbf{60.4\,ms} & \textbf{2.54$\times$} \\
+16K GQA-SplitKV Prefill ($Q$=32, 36L) & --- & \textbf{75.9\,ms} & FP16 (96.2\,ms K8V4) \\
+Dual-GPU P2P RDMA (59.4\,MB) & Host copy & \textbf{11.0\,ms} & \textbf{5.25\,GB/s} \\
 8K $B=1$ Decode (FP16) & 0.930\,ms & \textbf{0.223\,ms} & \textbf{4.16$\times$} \\
 8K $B=1$ Decode (K8V4) & 0.903\,ms & \textbf{0.255\,ms} & \textbf{3.55$\times$} \\
 DeepSeek-V3 MLA (4K, $d_c$=512) & 175.69\,ms & \textbf{1.152\,ms} & \textbf{152.5$\times$} \\
@@ -323,10 +328,10 @@ Key observations from Table~\ref{tab:micro} and Figure~\ref{fig:overview}:
 \label{sec:limitations}
 
 \paragraph{Prefix-Hit Bypass Regime.}
-As Table~\ref{tab:vllm_h2h} demonstrates, when a request shares an exact unpermuted prefix with a recent prompt, skipping bridge repair altogether is strictly faster ($51.6$\,ms vs.\ $222.2$\,ms). Production deployments should therefore run DAG-KV behind a fast prefix-match check (supported natively by our vLLM \texttt{KVConnector} plugin): exact prefix hits bypass repair in $O(1)$, while permutations and mid-file edits dispatch through Adjoint RoPE + LSE bridge repair.
+As Table~\ref{tab:vllm_h2h} demonstrates, DAG-KV's Hybrid Prefix-Chain Bypass stores compact post-repair bridge-token KV deltas per leading chunk chain (pinning zero BlockManager pool blocks) and restores them via a single vectorized scatter in $<0.5$\,ms, reducing same-order TTFT from $222.2$\,ms to $54.0$\,ms (within $2.1$\,ms of C++ vLLM APC's $51.9$\,ms) while dispatching permutations and mid-file edits through GQA-grouped Split-KV Adjoint RoPE + Query-Guided Global LSE repair.
 
 \paragraph{Hardware Scope.}
-All CUDA measurements were performed on dual Turing RTX 2080 Ti (\texttt{sm\_75}) GPUs. While our codebase implements Ada/Hopper (\texttt{sm\_89+}) native FP8 E4M3 Tensor Core prefill and Apple Silicon MLX/MPS backends, end-to-end throughput numbers on H100/B200 and M-series Metal silicon require direct benchmarking on those platforms. Similarly, extreme-context regimes ($64\text{K}\text{--}128\text{K}$ tokens) and multi-node RDMA/InfiniBand fabrics (beyond HTTP/Redis/S3) remain active directions for future scaling.
+All CUDA measurements were performed on dual Turing RTX 2080 Ti (\texttt{sm\_75}) GPUs. While our codebase implements Ada/Hopper (\texttt{sm\_89+}) native FP8 E4M3 Tensor Core prefill, Apple Silicon MLX/MPS backends, and NIXL/UCX/CUDA-P2P RDMA transports (with automatic hardware probing in \texttt{benchmarks/bench\_v061\_suite.py}), direct end-to-end throughput numbers on H100/B200, M-series Metal silicon, and multi-host InfiniBand clusters require physical target hardware. Similarly, $64\text{K}\text{--}128\text{K}$ LongBench evaluations on 80\,GB GPUs remain an active direction for future scaling.
 
 % ============================================================================
 \section{Conclusion}

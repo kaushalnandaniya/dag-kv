@@ -1,6 +1,6 @@
 """DAG-KV: Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE & LSE-Bounded Sparse Bridge Repair."""
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 from .chunkers.ast_chunker import ASTCodeChunker, ASTDeltaCache, DeltaSyncStats
 from .chunkers.document_chunker import MarkdownChunker, SlidingDocumentChunker
@@ -8,6 +8,7 @@ from .core.block_manager import BlockManager, LogicalBlock, OffsetBlockTable, Ph
 from .core.lse_probe import (
     LSEProbe,
     compute_lse_perturbation,
+    compute_query_relevance_scores,
     select_adaptive_bridge_tokens,
     select_bridge_tokens,
     select_submodular_bridge_tokens,
@@ -26,7 +27,13 @@ from .integrations.vllm import (
     DAGKVvLLMBlockManagerPlugin,
     DAGKVvLLMKVConnector,
 )
-from .integrations.vllm_plugin import DAGKVvLLMConnector
+from .integrations.vllm_plugin import (
+    DAGKVAttentionMetadata,
+    DAGKVvLLMAttentionBackend,
+    DAGKVvLLMAttentionImpl,
+    DAGKVvLLMConnector,
+    get_vllm_attention_backend,
+)
 from .kernels.dispatch import (
     adjoint_paged_attention,
     adjoint_prefill_attention,
@@ -47,8 +54,15 @@ from .models.qwen3_engine import Qwen3DAGKVEngine
 from .models.sharded_engine import ShardedDAGKVEngine
 from .models.tensor_parallel_engine import TensorParallelDAGKVEngine
 from .observability.tracing import configure_otel_tracing, get_tracer, is_otel_available, trace_span
+from .persistence.async_prefetch import AsyncTierPrefetcher
 from .persistence.disk_cache import DiskKVCache
 from .persistence.pinned_cpu_pool import PinnedCPUPool
+from .persistence.rdma_store import (
+    NIXLRDMAKVStore,
+    detect_best_rdma_transport,
+    is_nixl_available,
+    is_ucx_available,
+)
 from .persistence.remote_store import (
     DAGKVCacheNodeServer,
     RedisKVStore,
@@ -58,6 +72,7 @@ from .persistence.remote_store import (
 )
 from .serving.async_server import AsyncServer
 from .serving.scheduler import ContinuousBatchingScheduler
+from .serving.speculative import PromptLookupDrafter, SpeculativeDecoder
 from .worker.dual_gpu_pipeline import DualGPUPipeline
 from .worker.universal_pipeline import UniversalPipeline
 
@@ -74,6 +89,7 @@ __all__ = [
     "PhysicalBlock",
     "LSEProbe",
     "compute_lse_perturbation",
+    "compute_query_relevance_scores",
     "select_bridge_tokens",
     "select_submodular_bridge_tokens",
     "select_adaptive_bridge_tokens",
@@ -100,6 +116,10 @@ __all__ = [
     "DAGKVvLLMAttentionAdapter",
     "DAGKVvLLMKVConnector",
     "DAGKVvLLMConnector",
+    "DAGKVAttentionMetadata",
+    "DAGKVvLLMAttentionImpl",
+    "DAGKVvLLMAttentionBackend",
+    "get_vllm_attention_backend",
     "adjoint_paged_attention",
     "adjoint_prefill_attention",
     "sparse_bridge_attention",
@@ -122,6 +142,7 @@ __all__ = [
     "get_tracer",
     "trace_span",
     "configure_otel_tracing",
+    "AsyncTierPrefetcher",
     "DiskKVCache",
     "PinnedCPUPool",
     "RemoteKVStore",
@@ -129,7 +150,13 @@ __all__ = [
     "RedisKVStore",
     "S3KVStore",
     "DAGKVCacheNodeServer",
+    "NIXLRDMAKVStore",
+    "detect_best_rdma_transport",
+    "is_nixl_available",
+    "is_ucx_available",
     "ContinuousBatchingScheduler",
+    "PromptLookupDrafter",
+    "SpeculativeDecoder",
     "AsyncServer",
     "DualGPUPipeline",
     "UniversalPipeline",

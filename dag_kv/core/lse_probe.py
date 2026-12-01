@@ -141,6 +141,76 @@ def compute_lse_perturbation(
     return alpha_mean
 
 
+def compute_query_relevance_scores(
+    chunk_embeddings: torch.Tensor,
+    query_embeddings: torch.Tensor,
+    chunk_lengths: List[int],
+    window_right: int = 16,
+    window_left: int = 4,
+    idf_cutoff: float = 0.02,
+    z_threshold: float = 2.5,
+) -> List[torch.Tensor]:
+    """Computes Neural-IDF Suffix-to-Chunk Relevance for Query-Guided LSE Bridge Repair.
+
+    Implements the query-weighted adjoint attention sensitivity bound:
+        ||Delta o_suffix||_2 <= sum_i p_{suffix -> i} * (2 * alpha_i * ||V||_max)
+    by identifying cached context tokens with discriminative neural embedding similarity
+    to the downstream prompt suffix, suppressing high-frequency boilerplate/stopwords via
+    inverse context frequency (zero hardcoded token lists), and applying a forward-biased
+    local window max-pool so matched keys/identifiers (e.g., entity names, function defs)
+    automatically cover their adjacent values/implementations.
+
+    Args:
+        chunk_embeddings: Concatenated token embeddings for target chunks, shape (T_all, H).
+        query_embeddings: Token embeddings for non-special suffix tokens, shape (Q, H).
+        chunk_lengths: Token length of each target chunk summing to T_all.
+        window_right: Forward expansion radius after a matched token (covers key -> value).
+        window_left: Backward expansion radius before a matched token.
+        idf_cutoff: Suppresses query tokens matching > `idf_cutoff` fraction of all context tokens.
+        z_threshold: Standard-deviation threshold above global mean for discriminative peaks.
+
+    Returns:
+        List of 1D float32 relevance tensors in [0, 1], one per chunk in `chunk_lengths`.
+    """
+    dev = chunk_embeddings.device
+    if query_embeddings.shape[0] == 0 or chunk_embeddings.shape[0] == 0 or not chunk_lengths:
+        return [torch.zeros(L_c, device=dev, dtype=torch.float32) for L_c in chunk_lengths]
+
+    ec = F.normalize(chunk_embeddings.float(), dim=-1)  # (T_all, H)
+    eq = F.normalize(query_embeddings.float(), dim=-1)  # (Q, H)
+    sim = torch.matmul(ec, eq.T)  # (T_all, Q)
+
+    # Neural IDF: downweight query tokens that match heavily across many context tokens
+    high_match_frac = (sim > 0.65).float().mean(dim=0)  # (Q,)
+    inv_cut = 1.0 / max(idf_cutoff, 1e-4)
+    idf_q = torch.clamp(1.0 - high_match_frac * inv_cut, min=0.0)
+
+    mu = sim.mean(dim=0, keepdim=True)
+    sd = sim.std(dim=0, keepdim=True).clamp(min=0.05)
+    z = ((sim - mu) / sd - z_threshold).clamp(min=0.0) * idf_q.unsqueeze(0)
+    raw_all = z.max(dim=-1).values  # (T_all,)
+
+    rels: List[torch.Tensor] = []
+    off = 0
+    k_win = window_left + window_right + 1
+    for L_c in chunk_lengths:
+        r = raw_all[off : off + L_c]
+        off += L_c
+        if L_c == 0:
+            rels.append(r)
+            continue
+        padded = F.pad(r.view(1, 1, L_c), (window_right, window_left), value=0.0)
+        pooled = F.max_pool1d(padded, kernel_size=k_win, stride=1).view(L_c)
+        rels.append(pooled)
+
+    gmax = max((float(r.max().item()) for r in rels if r.numel() > 0), default=0.0)
+    if gmax > 1e-3:
+        rels = [r / gmax for r in rels]
+    else:
+        rels = [torch.zeros_like(r) for r in rels]
+    return rels
+
+
 def select_bridge_tokens(
     alpha: torch.Tensor,
     top_k_percent: float = 0.08,

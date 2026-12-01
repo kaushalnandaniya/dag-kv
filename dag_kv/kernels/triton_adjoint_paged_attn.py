@@ -224,7 +224,7 @@ def _triton_adjoint_paged_attn_gqa_splitkv_kernel(
     HEAD_DIM: tl.constexpr,
     SOFTCAP: tl.constexpr,
     SLIDING_WINDOW: tl.constexpr,
-    USE_FP16_DOT: tl.constexpr,
+    USE_TF32: tl.constexpr,
 ):
     """GQA-Grouped + Split-KV (FlashDecoding) Adjoint PagedAttention.
 
@@ -300,8 +300,8 @@ def _triton_adjoint_paged_attn_gqa_splitkv_kernel(
             k = tl.load(k_ptrs, mask=kv_mask, other=0.0)
 
             # Tensor Core MMA: (G_TILE, HEAD_DIM) x (HEAD_DIM, BLOCK_SIZE) -> (G_TILE, BLOCK_SIZE)
-            if USE_FP16_DOT:
-                scores = tl.dot(q_adj.to(tl.float16), tl.trans(k.to(tl.float16)), out_dtype=tl.float32) * sm_scale
+            if USE_TF32:
+                scores = tl.dot(q_adj, tl.trans(k.to(tl.float32)), input_precision="tf32") * sm_scale
             else:
                 scores = tl.dot(q_adj, tl.trans(k.to(tl.float32)), input_precision="ieee") * sm_scale
 
@@ -331,8 +331,8 @@ def _triton_adjoint_paged_attn_gqa_splitkv_kernel(
                 + offs_d[None, :] * stride_vd
             )
             v = tl.load(v_ptrs, mask=kv_mask, other=0.0)
-            if USE_FP16_DOT:
-                v_out = tl.dot(p.to(tl.float16), v.to(tl.float16), out_dtype=tl.float32)
+            if USE_TF32:
+                v_out = tl.dot(p, v.to(tl.float32), input_precision="tf32")
             else:
                 v_out = tl.dot(p, v.to(tl.float32), input_precision="ieee")
 
@@ -392,14 +392,16 @@ def get_cos_sin_cache(
         return _GLOBAL_COS_SIN_CACHE[key_typed]
 
     # Check legacy 4-tuple cache populated by model engines with custom inv_freq
+    # Never satisfy a float32 request by upcasting a lower-precision float16/bfloat16 cache!
     legacy_key = (head_dim, float(base), max_delta, dev)
     if freq_sig is None and legacy_key in _GLOBAL_COS_SIN_CACHE:
         cos_l, sin_l, db_l = _GLOBAL_COS_SIN_CACHE[legacy_key]
         if cos_l.dtype == dtype:
             return cos_l, sin_l, db_l
-        cos_c, sin_c = cos_l.to(dtype), sin_l.to(dtype)
-        _GLOBAL_COS_SIN_CACHE[key_typed] = (cos_c, sin_c, db_l)
-        return cos_c, sin_c, db_l
+        if dtype != torch.float32 or cos_l.dtype == torch.float32:
+            cos_c, sin_c = cos_l.to(dtype), sin_l.to(dtype)
+            _GLOBAL_COS_SIN_CACHE[key_typed] = (cos_c, sin_c, db_l)
+            return cos_c, sin_c, db_l
 
     delta_bias = max_delta
     deltas = torch.arange(-max_delta, max_delta + 1, device=dev, dtype=torch.float32)
@@ -527,7 +529,11 @@ def triton_adjoint_paged_attention(
 
     if use_gqa_splitkv:
         g_tile = 16 if gqa_group <= 16 else 32
-        use_fp16_dot = (q.dtype == torch.float16)
+        use_tf32 = _supports_native_bf16(q.device)
+        cos_f32, sin_f32, delta_bias_val = get_cos_sin_cache(
+            head_dim=head_dim, base=base, max_delta=delta_bias,
+            device=q.device, dtype=torch.float32, inv_freq=inv_freq,
+        )
         with torch.cuda.device(q.device):
             if splits == 1:
                 dummy_m = torch.empty((1,), dtype=torch.float32, device=q.device)
@@ -535,7 +541,7 @@ def triton_adjoint_paged_attention(
                 _triton_adjoint_paged_attn_gqa_splitkv_kernel[(batch_size, num_kv_heads, 1)](
                     q, k_pool, v_pool, out, dummy_m, dummy_l,
                     block_tables, offset_tables, block_start_tables, valid_lens_tables, seq_lens,
-                    cos_cache, sin_cache,
+                    cos_f32, sin_f32,
                     sm_scale=sm_scale, delta_bias=delta_bias_val,
                     stride_qb=q.stride(0), stride_qh=q.stride(1), stride_qm=q.stride(2), stride_qd=q.stride(3),
                     stride_kb=k_pool.stride(0), stride_kh=k_pool.stride(1), stride_kn=k_pool.stride(2), stride_kd=k_pool.stride(3),
@@ -547,14 +553,14 @@ def triton_adjoint_paged_attention(
                     stride_otb=offset_tables.stride(0), stride_otn=offset_tables.stride(1),
                     stride_bsb=block_start_tables.stride(0), stride_bsn=block_start_tables.stride(1),
                     stride_vlb=valid_lens_tables.stride(0), stride_vln=valid_lens_tables.stride(1),
-                    stride_cos_d=cos_cache.stride(0), stride_cos_dim=cos_cache.stride(1),
-                    stride_sin_d=sin_cache.stride(0), stride_sin_dim=sin_cache.stride(1),
+                    stride_cos_d=cos_f32.stride(0), stride_cos_dim=cos_f32.stride(1),
+                    stride_sin_d=sin_f32.stride(0), stride_sin_dim=sin_f32.stride(1),
                     num_total_blocks=max_blocks,
                     GQA_GROUP=gqa_group, G_TILE=g_tile, NUM_SPLITS=1,
                     BLOCK_SIZE=block_size, HEAD_DIM=head_dim,
                     SOFTCAP=float(attn_logit_softcapping),
                     SLIDING_WINDOW=int(sliding_window),
-                    USE_FP16_DOT=use_fp16_dot,
+                    USE_TF32=use_tf32,
                     num_warps=4, num_stages=2,
                 )
             else:
@@ -564,7 +570,7 @@ def triton_adjoint_paged_attention(
                 _triton_adjoint_paged_attn_gqa_splitkv_kernel[(batch_size, num_kv_heads, splits)](
                     q, k_pool, v_pool, mid_out, mid_m, mid_l,
                     block_tables, offset_tables, block_start_tables, valid_lens_tables, seq_lens,
-                    cos_cache, sin_cache,
+                    cos_f32, sin_f32,
                     sm_scale=sm_scale, delta_bias=delta_bias_val,
                     stride_qb=q.stride(0), stride_qh=q.stride(1), stride_qm=q.stride(2), stride_qd=q.stride(3),
                     stride_kb=k_pool.stride(0), stride_kh=k_pool.stride(1), stride_kn=k_pool.stride(2), stride_kd=k_pool.stride(3),
@@ -576,14 +582,14 @@ def triton_adjoint_paged_attention(
                     stride_otb=offset_tables.stride(0), stride_otn=offset_tables.stride(1),
                     stride_bsb=block_start_tables.stride(0), stride_bsn=block_start_tables.stride(1),
                     stride_vlb=valid_lens_tables.stride(0), stride_vln=valid_lens_tables.stride(1),
-                    stride_cos_d=cos_cache.stride(0), stride_cos_dim=cos_cache.stride(1),
-                    stride_sin_d=sin_cache.stride(0), stride_sin_dim=sin_cache.stride(1),
+                    stride_cos_d=cos_f32.stride(0), stride_cos_dim=cos_f32.stride(1),
+                    stride_sin_d=sin_f32.stride(0), stride_sin_dim=sin_f32.stride(1),
                     num_total_blocks=max_blocks,
                     GQA_GROUP=gqa_group, G_TILE=g_tile, NUM_SPLITS=splits,
                     BLOCK_SIZE=block_size, HEAD_DIM=head_dim,
                     SOFTCAP=float(attn_logit_softcapping),
                     SLIDING_WINDOW=int(sliding_window),
-                    USE_FP16_DOT=use_fp16_dot,
+                    USE_TF32=use_tf32,
                     num_warps=4, num_stages=2,
                 )
                 _triton_splitkv_reduce_kernel[(batch_size, num_heads)](

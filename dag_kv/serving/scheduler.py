@@ -420,16 +420,17 @@ class ContinuousBatchingScheduler:
                             active.append(req)
                     self.running_batch = active
 
-                # 1. Interleaved admission: cap prefills per step when decode batch is active
+                # 1. Interleaved admission: cap prefills per step when decode batch is active;
+                #    when multiple requests are admitted together, batch their suffix prefills!
                 admit_budget = (
                     self.max_prefills_per_step
                     if self.running_batch
                     else self.max_batch_size
                 )
-                admitted = 0
+                admit_reqs: List[RequestState] = []
                 while (
-                    admitted < admit_budget
-                    and len(self.running_batch) < self.max_batch_size
+                    len(admit_reqs) < admit_budget
+                    and len(self.running_batch) + len(admit_reqs) < self.max_batch_size
                     and not self.waiting_queue.empty()
                 ):
                     req = self.waiting_queue.get_nowait()
@@ -437,12 +438,15 @@ class ContinuousBatchingScheduler:
                         self._requests_by_id.pop(req.request_id, None)
                         await req.output_queue.put({"done": True, "finish_reason": "cancelled"})
                         continue
+                    admit_reqs.append(req)
+
+                if len(admit_reqs) == 1:
+                    req = admit_reqs[0]
                     try:
                         await asyncio.to_thread(self._prefill_request, req)
                         finished = await self._emit_token_and_check_done(req)
                         if not finished:
                             self.running_batch.append(req)
-                        admitted += 1
                         await asyncio.sleep(0)
                     except Exception as e:
                         req.status = "ERROR"
@@ -450,6 +454,20 @@ class ContinuousBatchingScheduler:
                         self._cleanup_request_blocks(req)
                         self._requests_by_id.pop(req.request_id, None)
                         await req.output_queue.put({"error": e, "done": True})
+                elif len(admit_reqs) > 1:
+                    results = await asyncio.to_thread(self._batched_prefill_requests, admit_reqs)
+                    for req, err in results:
+                        if err is not None:
+                            req.status = "ERROR"
+                            req.error = err
+                            self._cleanup_request_blocks(req)
+                            self._requests_by_id.pop(req.request_id, None)
+                            await req.output_queue.put({"error": err, "done": True})
+                        else:
+                            finished = await self._emit_token_and_check_done(req)
+                            if not finished:
+                                self.running_batch.append(req)
+                    await asyncio.sleep(0)
 
                 if not self.running_batch:
                     await asyncio.sleep(self.step_interval_s)
@@ -541,10 +559,8 @@ class ContinuousBatchingScheduler:
             active_chunks.append(chunk)
 
         table, doc_tokens = self.engine.assemble_prompt_dag(active_chunks, seq_id=req.request_id)
-        if len(active_chunks) > 1:
-            self.engine.repair_bridge_tokens(table, active_chunks)
 
-        # Batched Adjoint Prefill for user query suffix (replaces serial token-by-token loop!)
+        # Fused single-pass Bridge Repair + Batched Adjoint Suffix Prefill (with O(1) prefix bypass)
         turn_suffix = self._get_assistant_turn_suffix()
         query_text = req.query_str or ""
         if turn_suffix and not query_text.endswith(turn_suffix):
@@ -552,21 +568,27 @@ class ContinuousBatchingScheduler:
         q_ids = self.engine.tokenizer.encode(query_text, add_special_tokens=False) if query_text else []
         cur_pos = len(doc_tokens)
 
-        if len(q_ids) > 1 and hasattr(self.engine, "append_and_prefill_tokens"):
-            last_logits = self.engine.append_and_prefill_tokens(table, q_ids, start_pos=cur_pos)
+        if len(q_ids) > 1 and hasattr(self.engine, "repair_and_prefill_suffix"):
+            last_logits, _ = self.engine.repair_and_prefill_suffix(table, active_chunks, q_ids, start_pos=cur_pos)
             cur_pos += len(q_ids)
-        elif len(q_ids) == 1:
-            last_logits = self.engine.append_and_decode(table, token_id=q_ids[0], current_pos=cur_pos)
-            cur_pos += 1
-        elif q_ids:
-            last_logits = None
-            for q_tok in q_ids:
-                last_logits = self.engine.append_and_decode(table, token_id=q_tok, current_pos=cur_pos)
-                cur_pos += 1
         else:
-            init_tok = doc_tokens[-1] if doc_tokens else 0
-            last_logits = self.engine.append_and_decode(table, token_id=init_tok, current_pos=cur_pos)
-            cur_pos += 1
+            if len(active_chunks) > 1:
+                self.engine.repair_bridge_tokens(table, active_chunks)
+            if len(q_ids) > 1 and hasattr(self.engine, "append_and_prefill_tokens"):
+                last_logits = self.engine.append_and_prefill_tokens(table, q_ids, start_pos=cur_pos)
+                cur_pos += len(q_ids)
+            elif len(q_ids) == 1:
+                last_logits = self.engine.append_and_decode(table, token_id=q_ids[0], current_pos=cur_pos)
+                cur_pos += 1
+            elif q_ids:
+                last_logits = None
+                for q_tok in q_ids:
+                    last_logits = self.engine.append_and_decode(table, token_id=q_tok, current_pos=cur_pos)
+                    cur_pos += 1
+            else:
+                init_tok = doc_tokens[-1] if doc_tokens else 0
+                last_logits = self.engine.append_and_decode(table, token_id=init_tok, current_pos=cur_pos)
+                cur_pos += 1
 
         next_tok = self._sample_next_token(last_logits, req)
 
@@ -578,6 +600,86 @@ class ContinuousBatchingScheduler:
         req.generated_tokens.append(next_tok)
         req.status = "RUNNING"
         req.prefill_ms = (time.perf_counter() - t_start) * 1000.0
+
+    def _batched_prefill_requests(self, reqs: List[RequestState]) -> List[Tuple[RequestState, Optional[Exception]]]:
+        """Admits B requests together, sharing one batched ragged suffix prefill across the batch."""
+        if not hasattr(self.engine, "batched_append_and_prefill_tokens"):
+            out: List[Tuple[RequestState, Optional[Exception]]] = []
+            for req in reqs:
+                try:
+                    self._prefill_request(req)
+                    out.append((req, None))
+                except Exception as exc:
+                    out.append((req, exc))
+            return out
+
+        t_batch0 = time.perf_counter()
+        results: List[Tuple[RequestState, Optional[Exception]]] = []
+        ready_batch: List[Tuple[RequestState, OffsetBlockTable, List[CanonicalChunk], List[int], List[int], float]] = []
+        turn_suffix = self._get_assistant_turn_suffix()
+        disk_store = getattr(self.engine.block_manager, "disk_store", None)
+
+        for req in reqs:
+            t_req0 = time.perf_counter()
+            try:
+                active_chunks = []
+                for seg in req.file_segments:
+                    self.total_file_lookups += 1
+                    tok_ids = torch.tensor(
+                        self.engine.tokenizer.encode(seg, add_special_tokens=False),
+                        dtype=torch.int64,
+                        device=self.engine.device,
+                    )
+                    h_key = self.engine.canonicalizer.compute_chunk_hash(tok_ids)
+                    in_ram = h_key in self.engine._chunk_cache and h_key in self.engine.block_manager.canonical_registry
+                    in_disk = (
+                        not in_ram
+                        and disk_store is not None
+                        and hasattr(disk_store, "has_chunk")
+                        and disk_store.has_chunk(h_key)
+                    )
+                    if in_ram or in_disk:
+                        self.total_file_hits += 1
+                    active_chunks.append(self.engine.prefill_canonical_chunk(tok_ids))
+
+                table, doc_tokens = self.engine.assemble_prompt_dag(active_chunks, seq_id=req.request_id)
+                if len(active_chunks) > 1:
+                    self.engine.repair_bridge_tokens(table, active_chunks)
+
+                query_text = req.query_str or ""
+                if turn_suffix and not query_text.endswith(turn_suffix):
+                    query_text = query_text + turn_suffix
+                q_ids = self.engine.tokenizer.encode(query_text, add_special_tokens=False) if query_text else []
+                if not q_ids:
+                    q_ids = [doc_tokens[-1] if doc_tokens else 0]
+                ready_batch.append((req, table, active_chunks, doc_tokens, q_ids, t_req0))
+            except Exception as exc:
+                results.append((req, exc))
+
+        if ready_batch:
+            try:
+                tables = [x[1] for x in ready_batch]
+                q_lists = [x[4] for x in ready_batch]
+                start_positions = [len(x[3]) for x in ready_batch]
+                logits_b = self.engine.batched_append_and_prefill_tokens(tables, q_lists, start_positions)
+                t_done = time.perf_counter()
+                for idx, (req, table, active_chunks, doc_tokens, q_ids, t_req0) in enumerate(ready_batch):
+                    next_tok = self._sample_next_token(logits_b[idx], req)
+                    req.table = table
+                    req.active_chunks = active_chunks
+                    req.current_pos = len(doc_tokens) + len(q_ids)
+                    req.last_token = next_tok
+                    req.prompt_tokens_len = len(doc_tokens) + len(q_ids)
+                    req.generated_tokens.append(next_tok)
+                    req.status = "RUNNING"
+                    req.prefill_ms = (t_done - max(t_batch0, t_req0)) * 1000.0
+                    results.append((req, None))
+            except Exception as exc:
+                for req, table, _, _, _, _ in ready_batch:
+                    req.table = table
+                    results.append((req, exc))
+
+        return results
 
     def _batched_decode_step(self):
         """Executes a single GPU forward pass batched across all active running sequences."""

@@ -4,26 +4,26 @@
   "vllm_apc": {
     "vllm_version": "0.6.6.post1",
     "context_tokens": 2697,
-    "same_order_ttft_ms": 51.6,
-    "permuted_ttft_ms": 380.5,
+    "same_order_ttft_ms": 51.9,
+    "permuted_ttft_ms": 379.4,
     "permuted_em": "3/3",
     "permuted_doc_cache_hit_pct": 0.0,
-    "ide_edit_ttft_ms": 428.4
+    "ide_edit_ttft_ms": 427.2
   },
   "dag_kv": {
     "quantization": "k8v4",
     "cuda_graphs": true,
     "context_tokens": 2702,
-    "same_order_ttft_ms": 222.2,
-    "permuted_ttft_ms": 219.4,
+    "same_order_ttft_ms": 54.0,
+    "permuted_ttft_ms": 93.7,
     "permuted_em": "3/3",
     "permuted_doc_cache_hit_pct": 100.0,
-    "cuda_graph_decode_ms_per_tok": 17.72,
-    "ide_edit_ttft_ms": 276.0,
+    "cuda_graph_decode_ms_per_tok": 17.68,
+    "ide_edit_ttft_ms": 147.7,
     "ide_ast_token_reuse_pct": 92.7
   },
   "comparison": {
-    "permuted_ttft_speedup_x": 1.73,
-    "ide_edit_speedup_x": 1.55
+    "permuted_ttft_speedup_x": 4.05,
+    "ide_edit_speedup_x": 2.89
   }
 }

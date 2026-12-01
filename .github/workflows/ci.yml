@@ -70,4 +70,5 @@ jobs:
             tests/test_continuous_batching.py \
             tests/test_v04_upgrades.py \
             tests/test_v05_ecosystem.py \
-            tests/test_v06_production.py
+            tests/test_v06_production.py \
+            tests/test_v061_optimizations.py

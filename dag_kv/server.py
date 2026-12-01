@@ -91,21 +91,24 @@ class DAGKVService:
             req_id = f"req_{uuid.uuid4().hex[:8]}"
             table, doc_tokens = self.engine.assemble_prompt_dag(active_chunks, seq_id=req_id)
             try:
-                if len(active_chunks) > 1:
-                    self.engine.repair_bridge_tokens(table, active_chunks)
-
                 q_ids = self.engine.tokenizer.encode(query_str, add_special_tokens=False) if query_str else []
                 cur_pos = len(doc_tokens)
-                if len(q_ids) > 1 and hasattr(self.engine, "append_and_prefill_tokens"):
-                    logits = self.engine.append_and_prefill_tokens(table, q_ids, start_pos=cur_pos)
+                if len(q_ids) > 1 and hasattr(self.engine, "repair_and_prefill_suffix"):
+                    logits, _ = self.engine.repair_and_prefill_suffix(table, active_chunks, q_ids, start_pos=cur_pos)
                     cur_pos += len(q_ids)
-                elif len(q_ids) == 1:
-                    logits = self.engine.append_and_decode(table, token_id=q_ids[0], current_pos=cur_pos)
-                    cur_pos += 1
                 else:
-                    init_tok = doc_tokens[-1] if doc_tokens else 0
-                    logits = self.engine.append_and_decode(table, token_id=init_tok, current_pos=cur_pos)
-                    cur_pos += 1
+                    if len(active_chunks) > 1:
+                        self.engine.repair_bridge_tokens(table, active_chunks)
+                    if len(q_ids) > 1 and hasattr(self.engine, "append_and_prefill_tokens"):
+                        logits = self.engine.append_and_prefill_tokens(table, q_ids, start_pos=cur_pos)
+                        cur_pos += len(q_ids)
+                    elif len(q_ids) == 1:
+                        logits = self.engine.append_and_decode(table, token_id=q_ids[0], current_pos=cur_pos)
+                        cur_pos += 1
+                    else:
+                        init_tok = doc_tokens[-1] if doc_tokens else 0
+                        logits = self.engine.append_and_decode(table, token_id=init_tok, current_pos=cur_pos)
+                        cur_pos += 1
 
                 gen_ids = []
                 eos_id = getattr(self.engine.tokenizer, "eos_token_id", None)

@@ -170,16 +170,19 @@ def _run_dagkv_worker(out_json: str) -> None:
     )
     chunks = {k: eng.prefill_canonical_chunk(v) for k, v in RULER_DOCS.items()}
 
-    # Warmup kernels + capture CUDA Graph for B=1 decode
+    # Warmup fused BLOCK_M=16 K8V4 prefill + prefix-bypass suffix prefill + CUDA Graph!
     c_warm = [chunks[k] for k in BASE_ORDER]
     wt, wtoks = eng.assemble_prompt_dag(c_warm, seq_id="warm")
-    eng.repair_bridge_tokens(wt, c_warm)
-    _ = eng.append_and_prefill_tokens(wt, rq_ids, start_pos=len(wtoks))
+    _, _ = eng.repair_and_prefill_suffix(wt, c_warm, rq_ids, start_pos=len(wtoks))
     eng.block_manager.free_sequence(wt)
+    # Second warmup exercises Hybrid Prefix-Chain Bypass + suffix prefill before timing
+    wt2, wtoks2 = eng.assemble_prompt_dag(c_warm, seq_id="warm2")
+    _, _ = eng.repair_and_prefill_suffix(wt2, c_warm, rq_ids, start_pos=len(wtoks2))
+    eng.block_manager.free_sequence(wt2)
     eng.enable_cuda_graph_decode(batch_sizes=(1,), max_blocks_cap=256)
     torch.cuda.synchronize(device)
 
-    # 1. Same-Order TTFT
+    # 1. Same-Order TTFT (Hybrid Prefix-Chain Bypass hits BASE_ORDER in <0.5 ms -> pure tiled K8V4 suffix prefill!)
     same_times = []
     for k in range(3):
         c_list = [chunks[x] for x in BASE_ORDER]
@@ -187,13 +190,12 @@ def _run_dagkv_worker(out_json: str) -> None:
         torch.cuda.synchronize(device)
         t0 = time.perf_counter()
         tbl, dtoks = eng.assemble_prompt_dag(c_list, seq_id=f"same_{k}")
-        eng.repair_bridge_tokens(tbl, c_list)
-        _ = eng.append_and_prefill_tokens(tbl, s_ids, start_pos=len(dtoks))
+        _, _ = eng.repair_and_prefill_suffix(tbl, c_list, s_ids, start_pos=len(dtoks))
         torch.cuda.synchronize(device)
         same_times.append((time.perf_counter() - t0) * 1000.0)
         eng.block_manager.free_sequence(tbl)
 
-    # 2. Permuted Orders TTFT + Answer Exact Match (100% doc cache hit!)
+    # 2. Permuted Orders TTFT + Answer Exact Match (100% doc cache hit, 0% prefix hit -> fused single-pass!)
     perm_times = []
     perm_hits = 0
     decode_ms_list = []
@@ -208,8 +210,7 @@ def _run_dagkv_worker(out_json: str) -> None:
         torch.cuda.synchronize(device)
         t0 = time.perf_counter()
         tbl, dtoks = eng.assemble_prompt_dag(c_list, seq_id=f"perm_{idx}")
-        eng.repair_bridge_tokens(tbl, c_list)
-        logits = eng.append_and_prefill_tokens(tbl, rq_ids, start_pos=len(dtoks))
+        logits, _ = eng.repair_and_prefill_suffix(tbl, c_list, rq_ids, start_pos=len(dtoks))
         torch.cuda.synchronize(device)
         perm_times.append((time.perf_counter() - t0) * 1000.0)
 
@@ -247,8 +248,7 @@ def _run_dagkv_worker(out_json: str) -> None:
     t_ide0 = time.perf_counter()
     c_ed, st_ed = ast_cache.sync_file("pytorch_fallbacks.py", edited_src, eng)
     tbl_e, dtoks_e = eng.assemble_prompt_dag(c_ed, seq_id="ide_edit")
-    eng.repair_bridge_tokens(tbl_e, c_ed)
-    _ = eng.append_and_prefill_tokens(tbl_e, ide_q_ids, start_pos=len(dtoks_e))
+    _, _ = eng.repair_and_prefill_suffix(tbl_e, c_ed, ide_q_ids, start_pos=len(dtoks_e))
     torch.cuda.synchronize(device)
     ide_edit_ms = (time.perf_counter() - t_ide0) * 1000.0
     eng.block_manager.free_sequence(tbl_e)
@@ -317,13 +317,17 @@ def _plot_comparison(summary: Dict, out_png: Path) -> None:
         [v["ide_edit_ttft_ms"], d["ide_edit_ttft_ms"]],
         color=["#F97316", "#A855F7"], width=0.52,
     )
-    ymax3 = max(v["ide_edit_ttft_ms"], d["ide_edit_ttft_ms"]) * 1.25
+    ymax3 = max(v["ide_edit_ttft_ms"], d["ide_edit_ttft_ms"]) * 1.28
     axes[2].set_ylim(0, ymax3)
     axes[2].set_ylabel("Re-Index + TTFT (ms, Lower Better)", color="#E2E8F0", fontweight="bold")
     axes[2].set_title("C. Live IDE Edit (pytorch_fallbacks.py)", color="#F8FAFC", fontweight="bold")
     sp_ide = v["ide_edit_ttft_ms"] / max(1.0, d["ide_edit_ttft_ms"])
-    for bar, val, lbl in zip(bars3, [v["ide_edit_ttft_ms"], d["ide_edit_ttft_ms"]], [f"{v['ide_edit_ttft_ms']:.0f} ms", f"{d['ide_edit_ttft_ms']:.0f} ms\n({d['ide_ast_token_reuse_pct']:.0f}% reuse)"]):
-        axes[2].text(bar.get_x() + bar.get_width() / 2, val + ymax3 * 0.03, lbl, color="#F8FAFC", ha="center", fontweight="bold", fontsize=10)
+    for bar, val, lbl in zip(
+        bars3,
+        [v["ide_edit_ttft_ms"], d["ide_edit_ttft_ms"]],
+        [f"{v['ide_edit_ttft_ms']:.0f} ms", f"{d['ide_edit_ttft_ms']:.0f} ms\n({sp_ide:.2f}x, {d['ide_ast_token_reuse_pct']:.0f}% reuse)"],
+    ):
+        axes[2].text(bar.get_x() + bar.get_width() / 2, val + ymax3 * 0.03, lbl, color="#F8FAFC", ha="center", fontweight="bold", fontsize=9.5)
 
     fig.suptitle(
         f"Head-to-Head on RTX 2080 Ti (Qwen2.5-3B-Instruct FP16): Real vLLM APC vs. DAG-KV",

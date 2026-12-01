@@ -13,14 +13,16 @@ Users can launch vLLM with:
       --kv-transfer-config '{"kv_connector":"DAGKVConnector","kv_role":"kv_both"}'
 """
 
+from dataclasses import dataclass
 import logging
 import os
 import tempfile
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 import torch
 
 from dag_kv.integrations.vllm import DAGKVvLLMBlockManagerPlugin, DAGKVvLLMKVConnector
+from dag_kv.kernels.dispatch import adjoint_paged_attention, adjoint_prefill_attention
 from dag_kv.persistence.disk_cache import DiskKVCache
 
 logger = logging.getLogger("dag_kv.vllm_plugin")
@@ -225,6 +227,231 @@ class DAGKVvLLMConnector(_VLLMBase):  # type: ignore[misc]
 
     def close(self) -> None:
         self._closed = True
+
+
+# ---------------------------------------------------------------------------
+# Native vLLM Paged-Attention Adjoint RoPE Backend Hook
+# ---------------------------------------------------------------------------
+
+def _resolve_vllm_attn_bases():
+    """Returns (AttentionBackend, AttentionImpl) when vLLM is installed, else (object, object)."""
+    try:
+        from vllm.attention.backends.abstract import AttentionBackend, AttentionImpl
+        return AttentionBackend, AttentionImpl
+    except Exception:
+        return object, object
+
+
+_VLLMAttnBackendBase, _VLLMAttnImplBase = _resolve_vllm_attn_bases()
+
+
+@dataclass
+class DAGKVAttentionMetadata:
+    """Metadata bridging vLLM paged block tables to DAG-KV Query-Side Adjoint RoPE kernels."""
+
+    block_tables: torch.Tensor                         # (B, max_blocks) int32
+    seq_lens: torch.Tensor                             # (B,) int32
+    slot_mapping: Optional[torch.Tensor] = None        # (num_tokens,) int64/int32
+    offset_tables: Optional[torch.Tensor] = None       # (B, max_blocks) int32 per-block RoPE Delta_b
+    block_start_tables: Optional[torch.Tensor] = None  # (B, max_blocks) int32
+    valid_lens_tables: Optional[torch.Tensor] = None   # (B, max_blocks) int32
+    query_positions: Optional[torch.Tensor] = None     # (B, Q_LEN) int32 for multi-token prefill
+    num_prefill_tokens: int = 0
+    num_decode_tokens: int = 0
+    rope_base: float = 10000.0
+    inv_freq: Optional[torch.Tensor] = None
+
+
+class DAGKVvLLMAttentionImpl(_VLLMAttnImplBase):  # type: ignore[misc]
+    """Native vLLM AttentionImpl executing DAG-KV's Triton Adjoint PagedAttention & GQA Prefill.
+
+    Drops directly into vLLM's worker attention layer so permuted canonical KV blocks
+    stored in vLLM's standard `(2, num_blocks, block_size, num_kv_heads, head_dim)` pool
+    receive exact query-side Adjoint RoPE phase shifts `R(-Delta_b)` in SRAM registers
+    without mutating HBM or duplicating KV blocks.
+    """
+
+    def __init__(
+        self,
+        num_heads: int,
+        head_dim: int,
+        scale: float,
+        num_kv_heads: Optional[int] = None,
+        alibi_slopes: Optional[List[float]] = None,
+        sliding_window: Optional[int] = None,
+        kv_cache_dtype: str = "auto",
+        blocksparse_params: Optional[Dict[str, Any]] = None,
+        logits_soft_cap: Optional[float] = None,
+        rope_base: float = 10000.0,
+        **kwargs: Any,
+    ):
+        self.num_heads = int(num_heads)
+        self.head_dim = int(head_dim)
+        self.scale = float(scale)
+        self.num_kv_heads = int(num_kv_heads) if num_kv_heads is not None else self.num_heads
+        self.alibi_slopes = alibi_slopes
+        self.sliding_window = int(sliding_window) if sliding_window else 0
+        self.kv_cache_dtype = kv_cache_dtype
+        self.logits_soft_cap = float(logits_soft_cap) if logits_soft_cap else 0.0
+        self.rope_base = float(rope_base)
+
+    @staticmethod
+    def _scatter_kv_to_vllm_cache(
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: Optional[torch.Tensor],
+    ) -> None:
+        """Scatters `(N, KVH, D)` keys/values into vLLM's `(2, num_blocks, block_size, KVH, D)` cache."""
+        if slot_mapping is None or key is None or value is None or key.numel() == 0:
+            return
+        slots = slot_mapping.reshape(-1).to(dtype=torch.long, device=kv_cache.device)
+        valid = slots >= 0
+        if not valid.any():
+            return
+        valid_slots = slots[valid]
+        k_flat = kv_cache[0].reshape(-1, kv_cache.shape[-2], kv_cache.shape[-1])
+        v_flat = kv_cache[1].reshape(-1, kv_cache.shape[-2], kv_cache.shape[-1])
+        k_src = key.reshape(-1, kv_cache.shape[-2], kv_cache.shape[-1])[valid].to(dtype=k_flat.dtype)
+        v_src = value.reshape(-1, kv_cache.shape[-2], kv_cache.shape[-1])[valid].to(dtype=v_flat.dtype)
+        k_flat.index_copy_(0, valid_slots, k_src)
+        v_flat.index_copy_(0, valid_slots, v_src)
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: DAGKVAttentionMetadata,
+        k_scale: float = 1.0,
+        v_scale: float = 1.0,
+        attn_type: str = "decoder",
+        output: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Executes Adjoint RoPE attention directly over vLLM's paged KV cache tensor."""
+        orig_shape = query.shape
+        if kv_cache is not None and kv_cache.numel() > 0:
+            self._scatter_kv_to_vllm_cache(key, value, kv_cache, getattr(attn_metadata, "slot_mapping", None))
+
+        # Transpose zero-copy view from vLLM (num_blocks, BS, KVH, D) -> DAG-KV (num_blocks, KVH, BS, D)
+        k_pool = kv_cache[0].transpose(1, 2)
+        v_pool = kv_cache[1].transpose(1, 2)
+
+        bt = attn_metadata.block_tables
+        B = bt.shape[0]
+        ot = attn_metadata.offset_tables
+        if ot is None:
+            ot = torch.zeros_like(bt)
+        bs = getattr(attn_metadata, "block_start_tables", None)
+        vl = getattr(attn_metadata, "valid_lens_tables", None)
+        rope_base = getattr(attn_metadata, "rope_base", self.rope_base)
+        inv_freq = getattr(attn_metadata, "inv_freq", None)
+
+        q_flat = query.reshape(-1, self.num_heads, self.head_dim)
+        total_tokens = q_flat.shape[0]
+        q_pos = getattr(attn_metadata, "query_positions", None)
+
+        if q_pos is not None or total_tokens > B:
+            q_len = total_tokens // B
+            q_4d = q_flat.view(B, q_len, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
+            if q_pos is None:
+                # Derive contiguous trailing query positions from seq_lens
+                ends = attn_metadata.seq_lens.to(torch.int32).unsqueeze(1)
+                q_pos = (ends - q_len) + torch.arange(q_len, device=query.device, dtype=torch.int32).unsqueeze(0)
+            attn_out = adjoint_prefill_attention(
+                q=q_4d,
+                q_positions=q_pos,
+                k_pool=k_pool,
+                v_pool=v_pool,
+                block_tables=bt,
+                offset_tables=ot,
+                sm_scale=self.scale,
+                base=rope_base,
+                block_start_tables=bs,
+                valid_lens_tables=vl,
+                attn_logit_softcapping=self.logits_soft_cap,
+                sliding_window=self.sliding_window,
+                inv_freq=inv_freq,
+            )
+            res = attn_out.transpose(1, 2).reshape(orig_shape)
+        else:
+            q_4d = q_flat.view(B, 1, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
+            attn_out = adjoint_paged_attention(
+                q=q_4d,
+                k_pool=k_pool,
+                v_pool=v_pool,
+                block_tables=bt,
+                offset_tables=ot,
+                seq_lens=attn_metadata.seq_lens,
+                sm_scale=self.scale,
+                base=rope_base,
+                block_start_tables=bs,
+                valid_lens_tables=vl,
+                attn_logit_softcapping=self.logits_soft_cap,
+                sliding_window=self.sliding_window,
+                inv_freq=inv_freq,
+            )
+            res = attn_out.transpose(1, 2).reshape(orig_shape)
+
+        if output is not None:
+            output.copy_(res)
+            return output
+        return res
+
+
+class DAGKVvLLMAttentionBackend(_VLLMAttnBackendBase):  # type: ignore[misc]
+    """vLLM AttentionBackend descriptor exposing DAG-KV's Adjoint RoPE kernels."""
+
+    @staticmethod
+    def get_name() -> str:
+        return "DAG_KV_ADJOINT"
+
+    @staticmethod
+    def get_impl_cls() -> Type[DAGKVvLLMAttentionImpl]:
+        return DAGKVvLLMAttentionImpl
+
+    @staticmethod
+    def get_metadata_cls() -> Type[DAGKVAttentionMetadata]:
+        return DAGKVAttentionMetadata
+
+    @staticmethod
+    def get_kv_cache_shape(
+        num_blocks: int,
+        block_size: int,
+        num_kv_heads: int,
+        head_dim: int,
+    ) -> Tuple[int, ...]:
+        return (2, num_blocks, block_size, num_kv_heads, head_dim)
+
+    @staticmethod
+    def swap_blocks(
+        src_kv_cache: torch.Tensor,
+        dst_kv_cache: torch.Tensor,
+        src_to_dst: torch.Tensor,
+    ) -> None:
+        if src_to_dst.numel() == 0:
+            return
+        src_idx = src_to_dst[:, 0].to(dtype=torch.long, device=src_kv_cache.device)
+        dst_idx = src_to_dst[:, 1].to(dtype=torch.long, device=dst_kv_cache.device)
+        dst_kv_cache[:, dst_idx] = src_kv_cache[:, src_idx].to(device=dst_kv_cache.device)
+
+    @staticmethod
+    def copy_blocks(
+        kv_caches: List[torch.Tensor],
+        src_to_dists: torch.Tensor,
+    ) -> None:
+        if src_to_dists.numel() == 0:
+            return
+        for kv_cache in kv_caches:
+            src_idx = src_to_dists[:, 0].to(dtype=torch.long, device=kv_cache.device)
+            dst_idx = src_to_dists[:, 1].to(dtype=torch.long, device=kv_cache.device)
+            kv_cache[:, dst_idx] = kv_cache[:, src_idx]
+
+
+def get_vllm_attention_backend() -> Type[DAGKVvLLMAttentionBackend]:
+    """Returns the native vLLM Adjoint RoPE AttentionBackend class."""
+    return DAGKVvLLMAttentionBackend
 
 
 def register() -> bool:

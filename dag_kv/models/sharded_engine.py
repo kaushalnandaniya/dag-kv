@@ -470,7 +470,7 @@ class ShardedDAGKVEngine:
         B = len(tables)
         phys_list, slot_list = [], []
         for table in tables:
-            if len(table.blocks) == 0 or table.blocks[-1].valid_tokens == self.block_size or not table.blocks[-1].is_cow_shadow:
+            if len(table.blocks) == 0 or table.blocks[-1].valid_tokens == self.block_size or not table.blocks[-1].is_cow_shadow or table.blocks[-1].delta != 0:
                 pid = self._alloc_synchronized_block(is_canonical=False)
                 table.append_block(physical_idx=pid, delta=0, valid_tokens=1, is_cow_shadow=True)
                 slot_in_blk = 0
@@ -633,7 +633,7 @@ class ShardedDAGKVEngine:
 
         phys_list, slot_list = [], []
         for _ in range(q_len):
-            if len(table.blocks) == 0 or table.blocks[-1].valid_tokens == self.block_size or not table.blocks[-1].is_cow_shadow:
+            if len(table.blocks) == 0 or table.blocks[-1].valid_tokens == self.block_size or not table.blocks[-1].is_cow_shadow or table.blocks[-1].delta != 0:
                 pid = self._alloc_synchronized_block(is_canonical=False)
                 table.append_block(physical_idx=pid, delta=0, valid_tokens=1, is_cow_shadow=True)
                 slot_in_blk = 0
