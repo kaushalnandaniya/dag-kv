@@ -216,6 +216,7 @@ def _triton_adjoint_prefill_int8_kernel(
     BLOCK_M: tl.constexpr, BLOCK_SIZE: tl.constexpr, HEAD_DIM: tl.constexpr,
     SOFTCAP: tl.constexpr, SLIDING_WINDOW: tl.constexpr, USE_TF32: tl.constexpr,
     USE_FP8_DOT: tl.constexpr,
+    IS_FP8: tl.constexpr = False,
 ):
     """Tiled BLOCK_M=16 Adjoint Prefill for INT8 / FP8 KV pools."""
     cur_batch = tl.program_id(0)
@@ -251,6 +252,8 @@ def _triton_adjoint_prefill_int8_kernel(
 
     prev_delta = tl.full([], -2147483647, tl.int32)
     q_adj = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+    q_sc = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+    q_fp8 = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float8e4nv) if USE_FP8_DOT else tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
 
     for b in range(num_total_blocks):
         blk_start = tl.load(Block_start_ptr + cur_batch * stride_bsb + b * stride_bsn)
@@ -265,6 +268,9 @@ def _triton_adjoint_prefill_int8_kernel(
                 cos_val = tl.load(Cos_cache_ptr + delta_row * stride_cos_d + offs_d * stride_cos_dim).to(tl.float32)
                 sin_val = tl.load(Sin_cache_ptr + delta_row * stride_sin_d + offs_d * stride_sin_dim).to(tl.float32)
                 q_adj = q * cos_val[None, :] - q_rot * sin_val[None, :]
+                if USE_FP8_DOT:
+                    q_sc = tl.maximum(tl.max(tl.abs(q_adj), axis=1) / 448.0, 1e-6)
+                    q_fp8 = (q_adj / q_sc[:, None]).to(tl.float8e4nv)
                 prev_delta = delta
 
             tok_idx = blk_start + offs_n
@@ -274,21 +280,21 @@ def _triton_adjoint_prefill_int8_kernel(
                 causal_mask = causal_mask & (tok_idx[None, :] >= (q_pos[:, None] + 1 - SLIDING_WINDOW))
 
             kv_mask = n_valid[:, None]
-            k_q_t = tl.load(
+            k_q_raw = tl.load(
                 K_pool_ptr + phys_block * stride_kb + kv_head * stride_kh + offs_d[:, None] * stride_kd + offs_n[None, :] * stride_kn,
-                mask=n_valid[None, :], other=0,
-            ).to(tl.float32)
+                mask=n_valid[None, :], other=0.0 if IS_FP8 else 0,
+            )
             k_sc = tl.load(
                 K_scale_ptr + phys_block * stride_ksb + kv_head * stride_ksh + offs_n * stride_ksn,
                 mask=n_valid, other=0.0,
             ).to(tl.float32)
 
             if USE_FP8_DOT:
-                scores = tl.dot(q_adj.to(tl.float8e4nv), k_q_t.to(tl.float8e4nv), out_dtype=tl.float32) * k_sc[None, :] * sm_scale
+                scores = tl.dot(q_fp8, k_q_raw, out_dtype=tl.float32) * (q_sc[:, None] * sm_scale) * k_sc[None, :]
             elif USE_TF32:
-                scores = tl.dot(q_adj, k_q_t, input_precision="tf32") * k_sc[None, :] * sm_scale
+                scores = tl.dot(q_adj, k_q_raw.to(tl.float32), input_precision="tf32") * k_sc[None, :] * sm_scale
             else:
-                scores = tl.dot(q_adj, k_q_t, input_precision="ieee") * k_sc[None, :] * sm_scale
+                scores = tl.dot(q_adj, k_q_raw.to(tl.float32), input_precision="ieee") * k_sc[None, :] * sm_scale
 
             if SOFTCAP > 0.0:
                 x_cap = scores / SOFTCAP
@@ -310,7 +316,7 @@ def _triton_adjoint_prefill_int8_kernel(
 
             v_q = tl.load(
                 V_pool_ptr + phys_block * stride_vb + kv_head * stride_vh + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd,
-                mask=kv_mask, other=0,
+                mask=kv_mask, other=0.0 if IS_FP8 else 0,
             ).to(tl.float32)
             v_sc = tl.load(
                 V_scale_ptr + phys_block * stride_vsb + kv_head * stride_vsh + offs_n * stride_vsn,
@@ -681,6 +687,7 @@ def triton_adjoint_prefill_attention(
                     SOFTCAP=float(attn_logit_softcapping), SLIDING_WINDOW=int(sliding_window),
                     USE_TF32=use_tf32,
                     USE_FP8_DOT=use_fp8_dot,
+                    IS_FP8=bool(fp8_dt is not None and k_pool.dtype == fp8_dt),
                     num_warps=4, num_stages=2,
                 )
         else:

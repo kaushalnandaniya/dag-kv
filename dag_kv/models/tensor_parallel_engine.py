@@ -126,7 +126,7 @@ class TensorParallelDAGKVEngine:
         self.num_layers = self.config.num_hidden_layers
         self.num_heads = self.config.num_attention_heads
         self.num_kv_heads = getattr(self.config, "num_key_value_heads", self.num_heads)
-        self.head_dim = getattr(self.config, "head_dim", self.config.hidden_size // self.num_heads)
+        self.head_dim = getattr(self.config, "head_dim", None) or (self.config.hidden_size // self.num_heads)
         self.sm_scale = 1.0 / math.sqrt(self.head_dim)
         self.rope_base = float(getattr(self.config, "rope_theta", 1000000.0) or 1000000.0)
 

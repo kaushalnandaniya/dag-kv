@@ -21,7 +21,7 @@ class Gemma2DAGKVEngine(DAGKVEngine):
         return float(getattr(self.config, "rope_theta", 10000.0) or 10000.0)
 
     def _get_head_dim(self) -> int:
-        return getattr(self.config, "head_dim", 256)
+        return getattr(self.config, "head_dim", None) or 256
 
     def _get_sm_scale(self) -> float:
         scalar = getattr(self.config, "query_pre_attn_scalar", None)

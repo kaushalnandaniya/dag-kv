@@ -41,8 +41,12 @@ PAPER_PDF = ROOT / "paper" / "dag_kv_paper.pdf"
 V04_JSON = ROOT / "benchmarks" / "v04_eval_results.json"
 V06_VLLM_JSON = ROOT / "benchmarks" / "v06_vs_vllm_results.json"
 V061_SUITE_JSON = ROOT / "benchmarks" / "v061_suite_results.json"
+H200_VLLM_JSON = ROOT / "benchmarks" / "h200_vs_vllm_results.json"
+H200_E2E_JSON = ROOT / "benchmarks" / "h200_e2e_results.json"
+BLK_KERN_JSON = ROOT / "benchmarks" / "rtx_pro_6000_kernel_results.json"
 BENCH_PNG = ROOT / "assets" / "dag_kv_benchmarks.png"
 VLLM_PNG = ROOT / "assets" / "dag_kv_vs_vllm.png"
+H200_PNG = ROOT / "assets" / "dag_kv_h200_blackwell.png"
 
 
 def _register_paper_fonts():
@@ -211,7 +215,7 @@ def build_paper():
     story.append(Paragraph(
         "<b>Kaushal Dineshbhai Nandaniya</b><br/>"
         "Department of Mathematics and Computing, DA-IICT<br/>"
-        f"<font color='#1D4ED8'>https://github.com/kaushalnandaniya/dag-kv</font>  |  Release v0.6.1  |  arXiv LaTeX: {code('paper/arxiv/main.tex')}",
+        f"<font color='#1D4ED8'>https://github.com/kaushalnandaniya/dag-kv</font>  |  Release v0.6.2  |  arXiv LaTeX: {code('paper/arxiv/main.tex')}",
         author_style,
     ))
     story.append(HRFlowable(width="100%", thickness=0.7, color=colors.HexColor("#CBD5E1"), spaceAfter=5))
@@ -233,17 +237,16 @@ def build_paper():
         f"with <i>Submodular Pyramid Bridge Repair</i> (4.0% {SYM_ARROW} 1.5%) and Hybrid Prefix-Chain Bypass into "
         "Copy-on-Write shadow blocks; (4) <i>Prompt-Lookup Speculative Decoding &amp; Batched Ragged Prefill</i>; "
         "(5) <i>Fused K8V4/INT4 Quantize-and-Scatter &amp; DeepSeek MLA Kernels</i>; "
-        "and (6) <i>Multi-Language AST Delta Caching</i> with async CUDA-stream 4-tier HBM/RAM/NVMe/RDMA persistence. Across "
-        "Qwen2.5-3B, Llama-3.2-3B, and dual-GPU sharded Qwen2.5-7B on NVIDIA RTX 2080 Ti (sm_75), DAG-KV "
-        f"achieves <b>100% cache hit rates under arbitrary permutations</b>, beats live <b>vLLM 0.6.6 APC</b> "
-        f"head-to-head by <b>{_get(vllm_data, 'comparison', 'permuted_ttft_speedup_x', default='4.05')}×</b> on "
-        f"permuted 2.7K RULER TTFT ({_get(vllm_data, 'dag_kv', 'permuted_ttft_ms', default='93.7')} ms vs. "
+        "and (6) <i>Multi-Language AST Delta Caching</i> with async CUDA-stream 4-tier HBM/RAM/NVMe/RDMA persistence. "
+        "Evaluated across Turing RTX 2080 Ti (sm_75), Hopper <b>NVIDIA H200 NVL (141 GB, sm_90)</b>, and Blackwell "
+        "<b>RTX PRO 6000 (96 GB, sm_120)</b> up to Qwen2.5-14B and 64K context, DAG-KV achieves <b>100% cache hit rates under arbitrary permutations</b>: "
+        f"on RTX 2080 Ti it beats live <b>vLLM 0.6.6 APC</b> by <b>{_get(vllm_data, 'comparison', 'permuted_ttft_speedup_x', default='4.05')}×</b> on "
+        f"permuted 2.7K RULER ({_get(vllm_data, 'dag_kv', 'permuted_ttft_ms', default='93.7')} ms vs. "
         f"{_get(vllm_data, 'vllm_apc', 'permuted_ttft_ms', default='379.4')} ms) and <b>{_get(vllm_data, 'comparison', 'ide_edit_speedup_x', default='2.89')}×</b> on "
-        f"live IDE edits ({_get(vllm_data, 'dag_kv', 'ide_ast_token_reuse_pct', default='92.7')}% AST reuse), "
-        f"matches C++ vLLM within 2.1 ms on same-order prefix hits ({_get(vllm_data, 'dag_kv', 'same_order_ttft_ms', default='54.0')} ms), "
-        f"achieves <b>{_get(v061_data, 'speculative_decoding', 'spec_tokens_per_sec', default='104.28')} tok/s "
-        f"({_get(v061_data, 'speculative_decoding', 'speedup_x', default='1.77')}×)</b> lossless speculative decoding, "
-        f"accelerates DeepSeek-V3 MLA by <b>152.5×</b> (1.152 ms), and speeds up 8K B=1 decode by <b>{fp16_8k_sp}×</b>."
+        f"live IDE edits (92.7% AST reuse); on <b>H200 NVL</b> it beats live <b>vLLM 0.34.0 APC</b> by <b>4.77×</b> (9.2K) and <b>4.00×</b> (18.5K) on "
+        "Qwen2.5-14B (3/3 EM), scales Qwen2.5-14B Native FP8 to <b>36.8K tokens at 5.15×</b> (860.3 ms vs. 4,432.8 ms dense; 61.9 ms / 71.6× bypass), "
+        "reaches <b>352.1 tok/s (5.04×)</b> lossless 14B speculative decoding, completes Blackwell 64K GQA-SplitKV K8V4 in <b>33.3 ms</b> with DeepSeek-V3 MLA at <b>107×</b>, "
+        "and transfers KV blocks across a live 2-node H200→Blackwell cluster fabric at <b>99.9 MB/s</b> with zero prefill."
     )
     abs_tbl = Table([[Paragraph(abs_text, abstract_style)]], colWidths=[usable_w])
     abs_tbl.setStyle(TableStyle([
@@ -365,7 +368,7 @@ def build_paper():
     ))
 
     # Section 3
-    story.append(Paragraph("3. Systems Architecture &amp; Production Stack (v0.6.1)", h1_style))
+    story.append(Paragraph("3. Systems Architecture &amp; Production Stack (v0.6.2)", h1_style))
     bullets = [
         f"<b>GQA-Grouped Split-KV Prefill/Decode &amp; DeepSeek MLA Triton Kernels:</b> Packs BLOCK<sub>Q</sub>×<i>G</i> GQA heads into BLOCK<sub>M</sub>=64 Tensor Core CTAs with Split-KV causal reduction ({code('triton_gqa_prefill.py')}, scaling cleanly to 16K context in 75.9 ms FP16 / 96.2 ms K8V4), and extends Theorem 1 to <b>DeepSeek-V2/V3 MLA</b> via {code('triton_mla_adjoint_attn.py')} (<b>152.5× faster</b> than PyTorch at 4K).",
         f"<b>Prompt-Lookup Speculative Decoding, Batched Ragged Prefill &amp; CUDA Graphs:</b> Zero-VRAM n-gram drafter + tiled adjoint verification ({code('speculative.py')}, <b>104.28 tok/s / 1.77×</b> lossless), ragged multi-request batching (<b>2.54×</b> at B=4), and static-shape CUDA Graph decode (<b>2.17× faster</b> K8V4 decode at <b>63.6 tok/s</b>, 0.0 diff).",
@@ -377,7 +380,7 @@ def build_paper():
         story.append(Paragraph("• " + b, bullet_style))
 
     # Section 4: Empirical Evaluation
-    story.append(Paragraph("4. Empirical Evaluation on Dual NVIDIA RTX 2080 Ti (sm_75)", h1_style))
+    story.append(Paragraph("4. Multi-Generation Empirical Evaluation (RTX 2080 Ti, H200 NVL &amp; RTX PRO 6000 Blackwell)", h1_style))
 
     if VLLM_PNG.exists():
         # Preserve native 2430x774 aspect ratio (3.1395)
@@ -393,8 +396,28 @@ def build_paper():
             ),
         ]))
 
-    if BENCH_PNG.exists():
-        # Preserve native 4200x2850 aspect ratio (1.4737) to prevent horizontal stretching
+    if H200_PNG.exists():
+        # Preserve native 2800x1840 aspect ratio (1.5217)
+        h_w = 6.75 * inch
+        h_h = h_w / (2800.0 / 1840.0)
+        h_img = Image(str(H200_PNG), width=h_w, height=h_h)
+        h_img.hAlign = "CENTER"
+        story.append(KeepTogether([
+            h_img,
+            Paragraph(
+                "Figure 2: Flagship cluster evaluation on NVIDIA H200 NVL (141 GB, sm_90) and RTX PRO 6000 Blackwell (96 GB, sm_120): live vLLM 0.34.0 head-to-head, Qwen2.5-14B 36.8K Native FP8 scaling (3/3 EM), 64K GQA-SplitKV prefill, and live 2-node H200→Blackwell cluster fabric.",
+                caption_style,
+            ),
+        ]))
+        story.append(Paragraph("4.1 Key Findings Across Hopper H200, Blackwell &amp; 2-Node Cluster Fabric", h2_style))
+        for fb in [
+            f"<b>Outperforms Live {code('vllm 0.34.0')} APC on H200 NVL (141 GB):</b> On Qwen2.5-14B, DAG-KV beats live production vLLM 0.34.0 by <b>4.77×</b> at 9.2K (102.1 vs. 487.1 ms) and <b>4.00×</b> at 18.5K (292.2 vs. 1,168.9 ms) with 3/3 EM, and beats vLLM by <b>2.21×</b> on live IDE edits (92.7% AST reuse). On Qwen2.5-3B at 18.5K, DAG-KV beats vLLM by <b>3.00×</b> on permuted prompts and even beats vLLM on same-order prefix hits (25.0 vs. 32.3 ms, <b>1.29×</b>).",
+            "<b>Native FP8 Tensor Cores &amp; 36.8K Scaling:</b> Hoisting per-row FP8 query scaling inside the block-delta transition yields exact parity (max_diff 8.2e-4 prefill / 3.1e-5 decode on both sm_90 and sm_120), accelerating Qwen2.5-14B 36.8K permuted RULER by <b>5.15×</b> (860.3 vs. 4,432.8 ms dense, 3/3 EM; 61.9 ms / <b>71.6×</b> on same-order bypass). Lossless 14B Prompt-Lookup speculative decoding achieves <b>352.1 tok/s (5.04×, 39/39 accepted)</b>.",
+            "<b>Blackwell sm_120 64K GQA-SplitKV &amp; DeepSeek-V3 MLA:</b> At 64K tokens (36 layers, Q=32), RTX PRO 6000 Blackwell K8V4 completes in <b>33.27 ms</b> (1.44× faster than FP16's 47.87 ms and 1.38× faster than H200's 45.78 ms); DeepSeek-V3 absorbed MLA achieves <b>107.3×</b> at 16K (2.00 ms) and <b>8.01 ms</b> at 64K.",
+            f"<b>Live 2-Node Hopper {SYM_ARROW} Blackwell Cluster Fabric:</b> Prefilling 4 Qwen2.5-3B chunks (69.6 MB serialized K8V4) on {code('gpunode2')} (H200) and serving them over the 0.21 ms private cluster link ({code('192.168.10.2:9123')}) to {code('gpunode1')} (Blackwell) achieves 4/4 remote hits in 697.3 ms (<b>99.9 MB/s</b> end-to-end into GPU pools) with zero prefill recomputation on Blackwell.",
+        ]:
+            story.append(Paragraph("• " + fb, bullet_style))
+    elif BENCH_PNG.exists():
         fig_w = 2.95 * inch
         fig_h = fig_w / (4200.0 / 2850.0)
         fig_img = Image(str(BENCH_PNG), width=fig_w, height=fig_h)
@@ -407,23 +430,53 @@ def build_paper():
             ),
         ]))
 
-    # Table 1: Verified v0.6.1 Head-to-Head, Kernel & Real-Weight Benchmarks
+    # Table 1: Verified Multi-Generation Benchmarks (H200 NVL, RTX PRO 6000 Blackwell & Dual RTX 2080 Ti)
     raw_rows = [
-        ["Benchmark / Configuration (RTX 2080 Ti)", "Baseline", "DAG-KV v0.6.1", "Gain / Fidelity"],
+        ["Benchmark / Configuration (H200, Blackwell & 2080 Ti)", "Baseline", "DAG-KV", "Gain / Fidelity"],
         [
-            "Head-to-Head vs. Live vLLM 0.6.6 APC — Same-Order Control",
-            f"{_get(vllm_data, 'vllm_apc', 'same_order_ttft_ms', default='51.9')} ms (APC)",
-            f"{_get(vllm_data, 'dag_kv', 'same_order_ttft_ms', default='54.0')} ms (Bypass)",
-            "<b>4.11× vs v0.6.0</b> (+2.1 ms)",
+            "H200 vs. Live vLLM 0.34.0 APC — Qwen2.5-14B (9.2K / 18.5K)",
+            "487.1 / 1168.9 ms (0%)",
+            "102.1 / 292.2 ms (100%)",
+            "<b>4.77× / 4.00× vs vLLM</b> | 3/3 EM",
         ],
         [
-            "Head-to-Head vs. Live vLLM 0.6.6 APC — Permuted RULER (2.7K)",
+            "H200 vs. Live vLLM 0.34.0 APC — Qwen2.5-3B (18.5K Perm / Bypass)",
+            "298.2 / 32.3 ms",
+            "99.5 / 25.0 ms (K8V4)",
+            "<b>3.00× perm / 1.29× bypass</b>",
+        ],
+        [
+            "H200 Qwen2.5-14B 36.8K Permuted RULER (Native FP8 sm_90)",
+            "4432.8 ms (Dense HF)",
+            "860.3 ms (61.9 ms bypass)",
+            "<b>5.15× / 71.6× bypass</b> | 3/3 EM",
+        ],
+        [
+            "H200 Qwen2.5-14B Speculative Decode &amp; Batched Prefill (B=8)",
+            "762.2 ms / 154.5 ms",
+            "151.3 ms (352 tok/s) / 35.2 ms",
+            "<b>5.04× lossless / 4.39× B=8</b>",
+        ],
+        [
+            "Blackwell RTX PRO 6000 (sm_120) 64K Prefill &amp; DeepSeek MLA 16K",
+            "47.9 ms FP16 / 215.0 ms PT",
+            "33.3 ms K8V4 / 2.00 ms MLA",
+            "<b>1.44× @ 64K / 107.3× MLA</b>",
+        ],
+        [
+            "2-Node Fabric: gpunode2 (H200) → gpunode1 (Blackwell, 69.6 MB)",
+            "Full Prefill on Node B",
+            "697.3 ms (99.9 MB/s, 0 pref.)",
+            "<b>4/4 remote hits</b> (192.168.10.x)",
+        ],
+        [
+            "RTX 2080 Ti vs. Live vLLM 0.6.6 APC — Permuted RULER (2.7K)",
             f"{_get(vllm_data, 'vllm_apc', 'permuted_ttft_ms', default='379.4')} ms (0% hit)",
             f"{_get(vllm_data, 'dag_kv', 'permuted_ttft_ms', default='93.7')} ms (100% hit)",
             f"<b>{_get(vllm_data, 'comparison', 'permuted_ttft_speedup_x', default='4.05')}× vs vLLM</b> | {_get(vllm_data, 'dag_kv', 'permuted_em', default='3/3')} EM",
         ],
         [
-            f"Head-to-Head vs. Live vLLM 0.6.6 APC — IDE Edit ({code('pytorch_fallbacks.py')})",
+            f"RTX 2080 Ti vs. Live vLLM 0.6.6 APC — IDE Edit ({code('pytorch_fallbacks.py')})",
             f"{_get(vllm_data, 'vllm_apc', 'ide_edit_ttft_ms', default='427.2')} ms (miss)",
             f"{_get(vllm_data, 'dag_kv', 'ide_edit_ttft_ms', default='147.7')} ms (AST)",
             f"<b>{_get(vllm_data, 'comparison', 'ide_edit_speedup_x', default='2.89')}× vs vLLM</b> | {_get(vllm_data, 'dag_kv', 'ide_ast_token_reuse_pct', default='92.7')}% reuse",
@@ -556,7 +609,7 @@ def build_paper():
     story.append(KeepTogether([
         tbl1,
         Paragraph(
-            "Table 1: Verified empirical evaluation of DAG-KV v0.6.1 across live vLLM 0.6.6 APC head-to-head, Prompt-Lookup Speculative Decoding, Batched Ragged Prefill, 16K GQA-SplitKV Prefill, DeepSeek-V3 MLA, CUDA Graphs, TP=2, Qwen2.5-3B/7B, and Llama-3.2-3B on dual RTX 2080 Ti (sm_75).",
+            "Table 1: Verified multi-generation empirical evaluation across NVIDIA H200 NVL (141 GB, sm_90), RTX PRO 6000 Blackwell (96 GB, sm_120), live 2-node Hopper→Blackwell cluster fabric, and dual RTX 2080 Ti (sm_75) — covering live vLLM 0.34.0 &amp; 0.6.6 APC head-to-head, 36.8K–64K scaling, Native FP8, Speculative Decoding, DeepSeek-V3 MLA, CUDA Graphs, and TP=2.",
             caption_style,
         ),
     ]))

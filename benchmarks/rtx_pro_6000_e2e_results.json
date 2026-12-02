@@ -1,0 +1,122 @@
+{
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb",
+  "compute_capability": "sm_120",
+  "vram_gb": 23.62,
+  "torch_version": "2.12.0+cu130",
+  "cuda_version": "13.0",
+  "models": {
+    "Qwen/Qwen2.5-3B-Instruct": {
+      "model": "Qwen/Qwen2.5-3B-Instruct",
+      "ruler_by_ctx": {
+        "4096": {
+          "actual_tokens": 4641,
+          "dense_hf_ttft_ms": 756.13,
+          "dag_kv": {
+            "k8v4": {
+              "same_order_bypass_ms": 206.62,
+              "permuted_ttft_ms": 55.99,
+              "speedup_vs_dense_x": 13.5,
+              "em": "3/3"
+            },
+            "fp8": {
+              "same_order_bypass_ms": 284.35,
+              "permuted_ttft_ms": 59.28,
+              "speedup_vs_dense_x": 12.76,
+              "em": "3/3"
+            },
+            "none": {
+              "same_order_bypass_ms": 29.23,
+              "permuted_ttft_ms": 55.83,
+              "speedup_vs_dense_x": 13.54,
+              "em": "3/3"
+            }
+          }
+        },
+        "8192": {
+          "actual_tokens": 9177,
+          "dense_hf_ttft_ms": 1571.7,
+          "dag_kv": {
+            "k8v4": {
+              "same_order_bypass_ms": 31.78,
+              "permuted_ttft_ms": 132.89,
+              "speedup_vs_dense_x": 11.83,
+              "em": "3/3"
+            },
+            "fp8": {
+              "same_order_bypass_ms": 36.69,
+              "permuted_ttft_ms": 152.35,
+              "speedup_vs_dense_x": 10.32,
+              "em": "2/3"
+            },
+            "none": {
+              "same_order_bypass_ms": 34.33,
+              "permuted_ttft_ms": 142.0,
+              "speedup_vs_dense_x": 11.07,
+              "em": "3/3"
+            }
+          }
+        },
+        "16384": {
+          "actual_tokens": 18465,
+          "dense_hf_ttft_ms": 3483.34,
+          "dag_kv": {
+            "k8v4": {
+              "same_order_bypass_ms": 40.57,
+              "permuted_ttft_ms": 410.59,
+              "speedup_vs_dense_x": 8.48,
+              "em": "3/3"
+            },
+            "fp8": {
+              "same_order_bypass_ms": 50.0,
+              "permuted_ttft_ms": 460.43,
+              "speedup_vs_dense_x": 7.57,
+              "em": "3/3"
+            },
+            "none": {
+              "same_order_bypass_ms": 45.81,
+              "permuted_ttft_ms": 460.37,
+              "speedup_vs_dense_x": 7.57,
+              "em": "3/3"
+            }
+          }
+        }
+      },
+      "ide_edit": {
+        "file_tokens": 3104,
+        "dense_ttft_ms": 506.98,
+        "dag_kv_ast_ttft_ms": 83.23,
+        "speedup_vs_dense_x": 6.09,
+        "ast_token_reuse_pct": 92.7
+      },
+      "cuda_graph": {
+        "eager_ms_per_tok": 22.24,
+        "eager_tok_per_sec": 45.0,
+        "cuda_graph_ms_per_tok": 23.78,
+        "cuda_graph_tok_per_sec": 42.1,
+        "speedup_x": 0.94
+      },
+      "speculative": {
+        "std_ms": 973.22,
+        "spec_ms": 367.04,
+        "speedup_x": 2.65,
+        "spec_tok_per_sec": 136.2,
+        "accepted_draft_tokens": 30,
+        "draft_proposals": 38,
+        "mean_tokens_per_step": 2.76,
+        "lossless_token_match": false
+      },
+      "batched_prefill": {
+        "B=4": {
+          "serial_ms": 92.7,
+          "batched_ms": 30.1,
+          "speedup_x": 3.08
+        },
+        "B=8": {
+          "serial_ms": 184.93,
+          "batched_ms": 40.54,
+          "speedup_x": 4.56
+        }
+      }
+    }
+  }
+}

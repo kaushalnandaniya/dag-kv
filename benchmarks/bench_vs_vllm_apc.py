@@ -329,8 +329,9 @@ def _plot_comparison(summary: Dict, out_png: Path) -> None:
     ):
         axes[2].text(bar.get_x() + bar.get_width() / 2, val + ymax3 * 0.03, lbl, color="#F8FAFC", ha="center", fontweight="bold", fontsize=9.5)
 
+    gpu_label = summary.get("gpu", "GPU").replace("NVIDIA ", "").replace("GeForce ", "")
     fig.suptitle(
-        f"Head-to-Head on RTX 2080 Ti (Qwen2.5-3B-Instruct FP16): Real vLLM APC vs. DAG-KV",
+        f"Head-to-Head on {gpu_label} (Qwen2.5-3B-Instruct FP16): Real vLLM APC vs. DAG-KV",
         color="#F8FAFC", fontsize=13, fontweight="bold", y=0.98,
     )
     plt.tight_layout(rect=[0, 0, 1, 0.93])
@@ -344,6 +345,11 @@ def main():
     parser.add_argument("--worker", choices=["vllm", "dagkv", "all"], default="all")
     parser.add_argument("--worker-out", type=str, default="")
     parser.add_argument("--out", type=str, default="benchmarks/v06_vs_vllm_results.json")
+    parser.add_argument("--plot", type=str, default="assets/dag_kv_vs_vllm.png")
+    parser.add_argument("--vllm-python", type=str, default=sys.executable,
+                        help="Python interpreter with vLLM installed (may differ from the DAG-KV env).")
+    parser.add_argument("--dagkv-python", type=str, default=sys.executable)
+    parser.add_argument("--tmp-dir", type=str, default="/tmp")
     args = parser.parse_args()
 
     if args.worker == "vllm":
@@ -353,10 +359,10 @@ def main():
         _run_dagkv_worker(args.worker_out)
         return
 
-    v_json = "/tmp/dagkv_bench_vllm.json"
-    d_json = "/tmp/dagkv_bench_dagkv.json"
-    subprocess.run([sys.executable, __file__, "--worker", "vllm", "--worker-out", v_json], check=True)
-    subprocess.run([sys.executable, __file__, "--worker", "dagkv", "--worker-out", d_json], check=True)
+    v_json = str(Path(args.tmp_dir) / "dagkv_bench_vllm.json")
+    d_json = str(Path(args.tmp_dir) / "dagkv_bench_dagkv.json")
+    subprocess.run([args.vllm_python, __file__, "--worker", "vllm", "--worker-out", v_json], check=True)
+    subprocess.run([args.dagkv_python, __file__, "--worker", "dagkv", "--worker-out", d_json], check=True)
 
     v_res = json.loads(Path(v_json).read_text(encoding="utf-8"))
     d_res = json.loads(Path(d_json).read_text(encoding="utf-8"))
@@ -377,7 +383,7 @@ def main():
     out_p.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print("\n=== HEAD-TO-HEAD SUMMARY ===")
     print(json.dumps(summary, indent=2))
-    _plot_comparison(summary, Path("assets/dag_kv_vs_vllm.png"))
+    _plot_comparison(summary, Path(args.plot))
 
 
 if __name__ == "__main__":

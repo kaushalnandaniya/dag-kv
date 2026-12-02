@@ -122,7 +122,71 @@ def test_triton_adjoint_prefill_parity_all_modes(mode, caplog):
         sliding_window=96,
     )
     max_diff = (o_tri - o_ref).abs().max().item()
-    assert max_diff < 5e-3, f"{mode} prefill parity failed: max_diff={max_diff}"
+    # Ampere/Hopper/Blackwell (sm_80+) execute FP32 tl.dot on 10-bit TF32 Tensor Cores;
+    # for synthetic INT8 V values up to magnitude ~12.7, ~0.2% relative error (~0.025) is expected.
+    tol = 2.5e-2 if (mode == "int8" and torch.cuda.get_device_capability(dev)[0] >= 8) else 5e-3
+    assert max_diff < tol, f"{mode} prefill parity failed: max_diff={max_diff} (tol={tol})"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA GPU")
+def test_hopper_blackwell_native_fp8_prefill_and_decode_parity():
+    """Verifies sm_89+ native FP8 E4M3 Tensor Core GQA-SplitKV prefill and FP8 decode parity."""
+    from dag_kv.kernels.dispatch import adjoint_prefill_attention
+    from dag_kv.kernels.pytorch_fallbacks import pytorch_adjoint_paged_attention, pytorch_adjoint_prefill_attention
+    from dag_kv.kernels.triton_adjoint_paged_attn import triton_adjoint_paged_attention_int8
+    from dag_kv.kernels.triton_adjoint_prefill import _supports_native_fp8
+
+    dev = torch.device("cuda:0")
+    if not _supports_native_fp8(dev):
+        pytest.skip("Native FP8 Tensor Core path requires Ada/Hopper/Blackwell (sm_89+)")
+
+    torch.manual_seed(7)
+    B, H, M, H_kv, D, BS = 1, 16, 64, 2, 128, 16
+    num_blocks = 32
+    q = torch.randn(B, H, M, D, device=dev, dtype=torch.float16) * 0.5
+    k_raw = torch.randn(num_blocks, H_kv, BS, D, device=dev, dtype=torch.float16) * 0.5
+    v_raw = torch.randn(num_blocks, H_kv, BS, D, device=dev, dtype=torch.float16) * 0.5
+    ks = k_raw.float().abs().amax(dim=-1, keepdim=True).clamp(min=1e-5) / 448.0
+    vs = v_raw.float().abs().amax(dim=-1, keepdim=True).clamp(min=1e-5) / 448.0
+    k_fp8 = (k_raw.float() / ks).clamp(-448, 448).to(torch.float8_e4m3fn)
+    v_fp8 = (v_raw.float() / vs).clamp(-448, 448).to(torch.float8_e4m3fn)
+
+    bt = torch.arange(num_blocks, device=dev, dtype=torch.int32).unsqueeze(0)
+    ot = torch.zeros_like(bt)
+    ot[:, 8:] = 17
+    q_pos = torch.arange(448, 448 + M, device=dev, dtype=torch.int32).unsqueeze(0)
+    bs_tbl = (torch.arange(num_blocks, device=dev, dtype=torch.int32) * BS).unsqueeze(0)
+    vl_tbl = torch.full((1, num_blocks), BS, device=dev, dtype=torch.int32)
+
+    o_tri = adjoint_prefill_attention(
+        q=q, q_positions=q_pos, k_pool=k_fp8, v_pool=v_fp8,
+        block_tables=bt, offset_tables=ot, block_start_tables=bs_tbl, valid_lens_tables=vl_tbl,
+        k_scales=ks.squeeze(-1).half(), v_scales=vs.squeeze(-1).half(), base=1000000.0,
+    )
+    k_deq = (k_fp8.float() * ks).half()
+    v_deq = (v_fp8.float() * vs).half()
+    o_ref = pytorch_adjoint_prefill_attention(
+        q_bridge=q, bridge_positions=q_pos, k_pool=k_deq, v_pool=v_deq,
+        block_tables=bt, offset_tables=ot, block_start_tables=bs_tbl, valid_lens_tables=vl_tbl,
+        base=1000000.0,
+    )
+    assert (o_tri.float() - o_ref.float()).abs().max().item() < 1e-2
+
+    from dag_kv.kernels.pytorch_fallbacks import pytorch_adjoint_paged_attention
+    q_dec = q[:, :, -1:, :].contiguous()
+    sl = torch.tensor([512], device=dev, dtype=torch.int32)
+    d_tri = triton_adjoint_paged_attention_int8(
+        q=q_dec, k_pool=k_fp8, v_pool=v_fp8,
+        k_scales=ks.squeeze(-1).half(), v_scales=vs.squeeze(-1).half(),
+        block_tables=bt, offset_tables=ot, seq_lens=sl,
+        block_start_tables=bs_tbl, valid_lens_tables=vl_tbl, base=1000000.0,
+    )
+    d_ref = pytorch_adjoint_paged_attention(
+        q=q_dec, k_pool=k_deq, v_pool=v_deq,
+        block_tables=bt, offset_tables=ot, seq_lens=sl,
+        block_start_tables=bs_tbl, valid_lens_tables=vl_tbl, base=1000000.0,
+    )
+    assert (d_tri.float() - d_ref.float()).abs().max().item() < 5e-3
 
 
 # ---------------------------------------------------------------------------

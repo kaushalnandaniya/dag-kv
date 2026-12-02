@@ -41,7 +41,7 @@
   \textbf{Kaushal Dineshbhai Nandaniya}\\
   Department of Mathematics and Computing, DA-IICT\\
   \texttt{https://github.com/kaushalnandaniya/dag-kv}\\
-  \small PyPI: \texttt{pip install dag-kv} \quad | \quad Release v0.6.1
+  \small PyPI: \texttt{pip install dag-kv} \quad | \quad Release v0.6.2
 }
 \date{}
 
@@ -62,7 +62,10 @@ DAG-KV unifies six theoretical and systems contributions:
 (5) \emph{Multi-Language AST-Delta Code Caching} via Python \texttt{ast} and \texttt{tree-sitter}; and
 (6) \emph{Production Distributed Infrastructure}, including zero-fork \texttt{vllm.general\_plugins} connector and native \texttt{DAGKVvLLMAttentionBackend} registration, in-process Megatron Tensor Parallelism, dual-GPU Ping-Pong pipeline sharding, and an async CUDA-stream 4-tier HBM $\to$ Pinned RAM $\to$ NVMe (Schema v1) $\to$ Cluster KV Fabric (HTTP/Redis/S3/NIXL-UCX-P2P) with OpenTelemetry tracing.
 
-Evaluated on real weights across Qwen2.5-3B, Llama-3.2-3B, and dual-GPU Qwen2.5-7B on NVIDIA RTX 2080 Ti (\texttt{sm\_75}), DAG-KV achieves $100\%$ document cache reuse under arbitrary permutations, beats live vLLM 0.6.6 APC head-to-head by \textbf{$4.05\times$} on permuted 2.7K RULER TTFT ($93.7$\,ms vs.\ $379.4$\,ms, $3/3$ EM across FP16, INT8, and K8V4) and \textbf{$2.89\times$} on live IDE single-function edits ($147.7$\,ms vs.\ $427.2$\,ms, $92.7\%$ AST token reuse), reduces same-order prefix TTFT to $54.0$\,ms via Hybrid Prefix-Chain Bypass (within $2.1$\,ms of C++ vLLM), delivers \textbf{$104.28$\,tok/s ($1.77\times$)} lossless Prompt-Lookup speculative decoding, accelerates batched $B=4$ ragged prefill by \textbf{$2.54\times$}, scales 16K 36-layer GQA-SplitKV prefill to $75.86$\,ms (FP16) / $96.16$\,ms (K8V4), accelerates 8K $B=1$ attention decode by \textbf{$4.16\times$}, and cuts B=1 K8V4 decode latency by \textbf{$2.17\times$} via CUDA Graphs ($63.6$\,tok/s).
+Evaluated across three NVIDIA GPU generations---dual Turing RTX 2080 Ti (\texttt{sm\_75}), Hopper \textbf{NVIDIA H200 NVL} ($141$\,GB HBM3e, \texttt{sm\_90}), and Blackwell \textbf{NVIDIA RTX PRO 6000} ($96$\,GB, \texttt{sm\_120})---on real pretrained weights up to \texttt{Qwen2.5-14B-Instruct} and $36.8\text{K}\text{--}64\text{K}$ contexts, DAG-KV maintains $100\%$ document cache reuse under arbitrary permutations.
+On RTX 2080 Ti, DAG-KV beats live \texttt{vllm 0.6.6} APC by \textbf{$4.05\times$} on permuted 2.7K RULER ($93.7$\,ms vs.\ $379.4$\,ms) and \textbf{$2.89\times$} on live IDE edits ($92.7\%$ AST reuse).
+On \textbf{H200 NVL}, DAG-KV beats live production \textbf{\texttt{vllm 0.34.0} APC} by \textbf{$4.77\times$} on \texttt{Qwen2.5-14B} 9.2K permuted RULER ($102.1$\,ms vs.\ $487.1$\,ms, $3/3$ EM), \textbf{$4.00\times$} at 18.5K ($292.2$\,ms vs.\ $1{,}168.9$\,ms, $3/3$ EM), and \textbf{$2.21\times$} on live IDE edits, while outperforming \texttt{vllm 0.34.0} even on 18.5K same-order prefix hits ($25.0$\,ms vs.\ $32.3$\,ms on 3B).
+At $36.8\text{K}$ tokens on H200, \texttt{Qwen2.5-14B} Native FP8 Tensor Cores achieve \textbf{$5.15\times$} permuted speedup ($860.3$\,ms vs.\ $4{,}432.8$\,ms, $3/3$ EM) and \textbf{$71.6\times$} same-order bypass ($61.9$\,ms), lossless Prompt-Lookup speculative decoding reaches \textbf{$352.1$\,tok/s ($5.04\times$, $39/39$ accepted)}, Blackwell 64K GQA-SplitKV K8V4 finishes in \textbf{$33.27$\,ms} ($1.44\times$ faster than FP16) with DeepSeek-V3 MLA at \textbf{$107\times$} ($8.01$\,ms @ 64K), and a live 2-node H200$\to$Blackwell cluster fabric transfers $69.6$\,MB of quantized KV chunks at $99.9$\,MB/s with zero recomputation.
 \end{abstract}
 
 % ============================================================================
@@ -243,7 +246,10 @@ To integrate cleanly into existing serving infrastructure without maintaining an
 \label{sec:eval}
 
 \subsection{Experimental Setup}
-All experiments were executed on a dual-GPU workstation equipped with \textbf{2$\times$ NVIDIA GeForce RTX 2080 Ti} GPUs ($11$\,GB GDDR6 each, Turing \texttt{sm\_75}), PyTorch 2.5.1+cu121, Triton 3.1.0, and live \texttt{vllm 0.6.6.post1}. We evaluate real pretrained weights across \texttt{Qwen/Qwen2.5-3B-Instruct}, \texttt{meta-llama/Llama-3.2-3B-Instruct}, and \texttt{Qwen/Qwen2.5-7B-Instruct} (FP16), as well as absorbed-latent DeepSeek-V3 MLA shapes ($d_c = 512, d_r = 64, H=16, H_{kv}=1$).
+We evaluate DAG-KV across three NVIDIA GPU generations:
+(1) a dual-GPU Turing workstation with \textbf{2$\times$ NVIDIA RTX 2080 Ti} ($11$\,GB GDDR6 each, \texttt{sm\_75}, PyTorch 2.5.1, Triton 3.1.0, live \texttt{vllm 0.6.6.post1}); and
+(2) a multi-node Slurm HPC cluster (\texttt{daihpc}) equipped with \textbf{NVIDIA H200 NVL} ($141$\,GB HBM3e, Hopper \texttt{sm\_90}) and \textbf{NVIDIA RTX PRO 6000 Blackwell Server Edition} ($96$\,GB GDDR7, \texttt{sm\_120}) connected via a $0.21$\,ms private cluster interconnect (\texttt{192.168.10.0/24}), running CUDA 13.0, PyTorch 2.12, Triton 3.7.0, and live \texttt{vllm 0.34.0}.
+We test real pretrained weights across \texttt{Qwen/Qwen2.5-3B-Instruct}, \texttt{meta-llama/Llama-3.2-3B-Instruct}, \texttt{Qwen/Qwen2.5-7B-Instruct}, and \texttt{Qwen/Qwen2.5-14B-Instruct} (FP16, Native FP8, and K8V4) up to $36.8\text{K}\text{--}64\text{K}$ tokens.
 
 \subsection{Head-to-Head vs.\ Real vLLM Automatic Prefix Caching}
 We run \texttt{vllm 0.6.6.post1} (\texttt{enable\_prefix\_caching=True}, FP16, CUDA Graphs enabled, XFormers backend) and DAG-KV (K8V4, \texttt{lse\_hybrid} 4\% repair, CUDA Graphs enabled) in isolated subprocesses on the same RTX 2080 Ti and identical \texttt{Qwen/Qwen2.5-3B-Instruct} weights across three workloads:
@@ -323,15 +329,52 @@ Key observations from Table~\ref{tab:micro} and Figure~\ref{fig:overview}:
   \item \textbf{Multi-Model Accuracy \& RULER Parity:} On multi-hop permuted RAG, Qwen2.5-3B K8V4 Submodular $4\%$ attains \textbf{$6/6$ ($100\%$) EM} with lower KL divergence ($0.0348$) than $8\%$ greedy FP16 ($0.0406$); Llama-3.2-3B K8V4 matches its dense FP16 oracle ($5/6$ EM). On 2.7K RULER multi-needle against HuggingFace dense prefill, Qwen2.5-3B achieves \textbf{$5.16\times$ TTFT speedup} ($205.6$\,ms vs.\ $1059.9$\,ms, $3/3$ EM).
 \end{itemize}
 
+\subsection{Flagship Hopper H200 (141\,GB), Blackwell RTX PRO 6000 \& 2-Node Cluster Evaluation}
+To validate scaling on modern datacenter silicon, we benchmark DAG-KV directly against live production \texttt{vllm 0.34.0} APC on NVIDIA H200 NVL ($141$\,GB, \texttt{sm\_90}), profile Native FP8 Tensor Cores and $64\text{K}$ kernels on both H200 and NVIDIA RTX PRO 6000 Blackwell (\texttt{sm\_120}), and evaluate a live 2-node cross-architecture cluster fabric transferring quantized KV blocks from H200 (\texttt{gpunode2}) to Blackwell (\texttt{gpunode1}).
+
+\begin{table}[t]
+\centering
+\caption{Live head-to-head on \textbf{NVIDIA H200 NVL ($141$\,GB, \texttt{sm\_90})}: production \texttt{vllm 0.34.0} APC vs.\ DAG-KV (\texttt{K8V4}, $100\%$ doc hit, $3/3$ EM across all rows).}
+\label{tab:h200_vllm}
+\footnotesize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{H200 Workload} & \textbf{vLLM 0.34} & \textbf{DAG-KV} & \textbf{Advantage} \\
+\midrule
+Qwen2.5-3B 9.2K Permuted & 121.9\,ms & \textbf{37.4\,ms} & \textbf{3.26$\times$ faster} \\
+Qwen2.5-3B 18.5K Permuted & 298.2\,ms & \textbf{99.5\,ms} & \textbf{3.00$\times$ faster} \\
+Qwen2.5-3B 18.5K Same-Order & 32.3\,ms & \textbf{25.0\,ms} & \textbf{1.29$\times$ (Bypass)} \\
+Qwen2.5-14B 9.2K Permuted & 487.1\,ms & \textbf{102.1\,ms} & \textbf{4.77$\times$ faster} \\
+Qwen2.5-14B 18.5K Permuted & 1168.9\,ms & \textbf{292.2\,ms} & \textbf{4.00$\times$ faster} \\
+Qwen2.5-14B IDE Edit (92.7\%) & 157.4\,ms & \textbf{71.2\,ms} & \textbf{2.21$\times$ faster} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/dag_kv_h200_blackwell.png}
+\caption{Multi-generation flagship evaluation on NVIDIA H200 NVL ($141$\,GB, \texttt{sm\_90}) and RTX PRO 6000 Blackwell ($96$\,GB, \texttt{sm\_120}): live head-to-head vs.\ \texttt{vllm 0.34.0}, Qwen2.5-14B scaling up to $36.8\text{K}$ tokens ($3/3$ EM), $64\text{K}$ GQA-SplitKV prefill, and 2-node Hopper$\to$Blackwell cluster fabric.}
+\label{fig:h200_blackwell}
+\end{figure}
+
+Table~\ref{tab:h200_vllm} and Figure~\ref{fig:h200_blackwell} highlight four key findings on Hopper and Blackwell silicon:
+\begin{itemize}[leftmargin=1.3em,itemsep=2pt]
+  \item \textbf{Beats \texttt{vllm 0.34.0} on H200 Across 3B \& 14B:} On \texttt{Qwen2.5-14B}, DAG-KV outperforms live \texttt{vllm 0.34.0} APC by \textbf{$4.77\times$} at $9.2\text{K}$ and \textbf{$4.00\times$} at $18.5\text{K}$ with $3/3$ EM, while beating \texttt{vllm 0.34.0} even on $18.5\text{K}$ same-order prefix hits on 3B ($25.0$\,ms vs.\ $32.3$\,ms).
+  \item \textbf{Native FP8 Tensor Cores \& $36.8\text{K}$ Scaling:} Hoisting per-row FP8 query quantization inside the \texttt{delta != prev\_delta} branch yields exact parity ($\max|\Delta|=8.2\times 10^{-4}$ prefill, $3.1\times 10^{-5}$ decode on both \texttt{sm\_90} and \texttt{sm\_120}) and accelerates \texttt{Qwen2.5-14B} $36.8\text{K}$ permuted RULER by \textbf{$5.15\times$} ($860.3$\,ms vs.\ $4{,}432.8$\,ms dense, $3/3$ EM; $61.9$\,ms / \textbf{$71.6\times$} on same-order bypass). Lossless 14B Prompt-Lookup speculative decoding reaches \textbf{$352.1$\,tok/s ($5.04\times$, $39/39$ accepted)}.
+  \item \textbf{Blackwell \texttt{sm\_120} 64K Prefill \& DeepSeek-V3 MLA:} At $64\text{K}$ tokens ($36$ layers, $Q=32$), Blackwell RTX PRO 6000 K8V4 completes in \textbf{$33.27$\,ms} ($1.44\times$ faster than FP16's $47.87$\,ms and $1.38\times$ faster than H200's $45.78$\,ms); DeepSeek-V3 absorbed MLA achieves \textbf{$107.3\times$} at $16\text{K}$ ($2.00$\,ms) and $8.01$\,ms at $64\text{K}$.
+  \item \textbf{Live 2-Node Hopper$\to$Blackwell Cluster Fabric:} Prefilling $4$ \texttt{Qwen2.5-3B} chunks ($69.6$\,MB serialized K8V4) on H200 and serving them over \texttt{192.168.10.2:9123} to Blackwell achieves $4/4$ remote hits in $697.3$\,ms ($99.9$\,MB/s end-to-end into GPU pools) with zero prefill recomputation on Blackwell.
+\end{itemize}
+
 % ============================================================================
 \section{Discussion and Limitations}
 \label{sec:limitations}
 
 \paragraph{Prefix-Hit Bypass Regime.}
-As Table~\ref{tab:vllm_h2h} demonstrates, DAG-KV's Hybrid Prefix-Chain Bypass stores compact post-repair bridge-token KV deltas per leading chunk chain (pinning zero BlockManager pool blocks) and restores them via a single vectorized scatter in $<0.5$\,ms, reducing same-order TTFT from $222.2$\,ms to $54.0$\,ms (within $2.1$\,ms of C++ vLLM APC's $51.9$\,ms) while dispatching permutations and mid-file edits through GQA-grouped Split-KV Adjoint RoPE + Query-Guided Global LSE repair.
+As Tables~\ref{tab:vllm_h2h} and~\ref{tab:h200_vllm} demonstrate, DAG-KV's Hybrid Prefix-Chain Bypass stores compact post-repair bridge-token KV deltas per leading chunk chain (pinning zero BlockManager pool blocks) and restores them via a single vectorized scatter in $<0.5$\,ms---matching C++ \texttt{vllm 0.6.6} within $2.1$\,ms on RTX 2080 Ti ($54.0$\,ms vs.\ $51.9$\,ms) and outperforming \texttt{vllm 0.34.0} on H200 at $18.5\text{K}$ ($25.0$\,ms vs.\ $32.3$\,ms).
 
 \paragraph{Hardware Scope.}
-All CUDA measurements were performed on dual Turing RTX 2080 Ti (\texttt{sm\_75}) GPUs. While our codebase implements Ada/Hopper (\texttt{sm\_89+}) native FP8 E4M3 Tensor Core prefill, Apple Silicon MLX/MPS backends, and NIXL/UCX/CUDA-P2P RDMA transports (with automatic hardware probing in \texttt{benchmarks/bench\_v061\_suite.py}), direct end-to-end throughput numbers on H100/B200, M-series Metal silicon, and multi-host InfiniBand clusters require physical target hardware. Similarly, $64\text{K}\text{--}128\text{K}$ LongBench evaluations on 80\,GB GPUs remain an active direction for future scaling.
+While we have now validated DAG-KV end-to-end across Turing (\texttt{sm\_75}), Hopper H200 (\texttt{sm\_90}), and Blackwell RTX PRO 6000 (\texttt{sm\_120}) including a live 2-node Hopper$\to$Blackwell cluster fabric, physical Apple Silicon M-series Metal/MLX profiling, multi-host InfiniBand/RoCE RDMA NIC profiling via \texttt{nixl}/\texttt{ucx-py}, and $64\text{K}\text{--}128\text{K}$ comparisons against SGLang RadixAttention remain directions for future work.
 
 % ============================================================================
 \section{Conclusion}

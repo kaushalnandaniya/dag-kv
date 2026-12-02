@@ -1,0 +1,153 @@
+{
+  "gpu": "NVIDIA H200 NVL",
+  "models": {
+    "Qwen/Qwen2.5-3B-Instruct": {
+      "vllm_apc": {
+        "vllm_version": "0.34.0",
+        "model": "Qwen/Qwen2.5-3B-Instruct",
+        "by_ctx": {
+          "4096": {
+            "actual_tokens": 4641,
+            "same_order_ttft_ms": 12.72,
+            "permuted_ttft_ms": 60.81,
+            "permuted_em": "3/3",
+            "permuted_doc_cache_hit_pct": 0.0
+          },
+          "8192": {
+            "actual_tokens": 9177,
+            "same_order_ttft_ms": 18.29,
+            "permuted_ttft_ms": 121.89,
+            "permuted_em": "3/3",
+            "permuted_doc_cache_hit_pct": 0.0
+          },
+          "16384": {
+            "actual_tokens": 18465,
+            "same_order_ttft_ms": 32.28,
+            "permuted_ttft_ms": 298.16,
+            "permuted_em": "3/3",
+            "permuted_doc_cache_hit_pct": 0.0
+          }
+        },
+        "ide_edit_ttft_ms": 41.4
+      },
+      "dag_kv": {
+        "model": "Qwen/Qwen2.5-3B-Instruct",
+        "quantization": "k8v4",
+        "by_ctx": {
+          "4096": {
+            "actual_tokens": 4646,
+            "same_order_ttft_ms": 15.21,
+            "permuted_ttft_ms": 23.7,
+            "permuted_em": "3/3",
+            "permuted_doc_cache_hit_pct": 100.0
+          },
+          "8192": {
+            "actual_tokens": 9182,
+            "same_order_ttft_ms": 17.16,
+            "permuted_ttft_ms": 37.36,
+            "permuted_em": "3/3",
+            "permuted_doc_cache_hit_pct": 100.0
+          },
+          "16384": {
+            "actual_tokens": 18470,
+            "same_order_ttft_ms": 25.04,
+            "permuted_ttft_ms": 99.52,
+            "permuted_em": "3/3",
+            "permuted_doc_cache_hit_pct": 100.0
+          }
+        },
+        "ide_edit_ttft_ms": 35.07,
+        "ide_ast_reuse_pct": 92.7
+      },
+      "comparison": {
+        "4096": {
+          "permuted_speedup_x": 2.57,
+          "same_order_delta_ms": 2.49
+        },
+        "8192": {
+          "permuted_speedup_x": 3.26,
+          "same_order_delta_ms": -1.13
+        },
+        "16384": {
+          "permuted_speedup_x": 3.0,
+          "same_order_delta_ms": -7.24
+        },
+        "ide_edit_speedup_x": 1.18
+      }
+    },
+    "Qwen/Qwen2.5-14B-Instruct": {
+      "vllm_apc": {
+        "vllm_version": "0.34.0",
+        "model": "Qwen/Qwen2.5-14B-Instruct",
+        "by_ctx": {
+          "4096": {
+            "actual_tokens": 4641,
+            "same_order_ttft_ms": 19.92,
+            "permuted_ttft_ms": 244.77,
+            "permuted_em": "3/3",
+            "permuted_doc_cache_hit_pct": 0.0
+          },
+          "8192": {
+            "actual_tokens": 9177,
+            "same_order_ttft_ms": 26.02,
+            "permuted_ttft_ms": 487.09,
+            "permuted_em": "3/3",
+            "permuted_doc_cache_hit_pct": 0.0
+          },
+          "16384": {
+            "actual_tokens": 18465,
+            "same_order_ttft_ms": 39.53,
+            "permuted_ttft_ms": 1168.91,
+            "permuted_em": "3/3",
+            "permuted_doc_cache_hit_pct": 0.0
+          }
+        },
+        "ide_edit_ttft_ms": 157.36
+      },
+      "dag_kv": {
+        "model": "Qwen/Qwen2.5-14B-Instruct",
+        "quantization": "k8v4",
+        "by_ctx": {
+          "4096": {
+            "actual_tokens": 4646,
+            "same_order_ttft_ms": 60.66,
+            "permuted_ttft_ms": 258.29,
+            "permuted_em": "3/3",
+            "permuted_doc_cache_hit_pct": 100.0
+          },
+          "8192": {
+            "actual_tokens": 9182,
+            "same_order_ttft_ms": 34.02,
+            "permuted_ttft_ms": 102.06,
+            "permuted_em": "3/3",
+            "permuted_doc_cache_hit_pct": 100.0
+          },
+          "16384": {
+            "actual_tokens": 18470,
+            "same_order_ttft_ms": 45.3,
+            "permuted_ttft_ms": 292.18,
+            "permuted_em": "3/3",
+            "permuted_doc_cache_hit_pct": 100.0
+          }
+        },
+        "ide_edit_ttft_ms": 71.15,
+        "ide_ast_reuse_pct": 92.7
+      },
+      "comparison": {
+        "4096": {
+          "permuted_speedup_x": 0.95,
+          "same_order_delta_ms": 40.74
+        },
+        "8192": {
+          "permuted_speedup_x": 4.77,
+          "same_order_delta_ms": 8.0
+        },
+        "16384": {
+          "permuted_speedup_x": 4.0,
+          "same_order_delta_ms": 5.77
+        },
+        "ide_edit_speedup_x": 2.21
+      }
+    }
+  }
+}

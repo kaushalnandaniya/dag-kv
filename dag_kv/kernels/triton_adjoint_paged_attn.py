@@ -92,6 +92,7 @@ def _triton_adjoint_paged_attn_decode_kernel(
     HEAD_DIM: tl.constexpr,
     SOFTCAP: tl.constexpr,
     SLIDING_WINDOW: tl.constexpr,
+    IS_FP8: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -735,6 +736,7 @@ def _triton_adjoint_paged_attn_int4_decode_kernel(
     V_GROUP_HALF_DIM: tl.constexpr,
     SOFTCAP: tl.constexpr,
     SLIDING_WINDOW: tl.constexpr,
+    IS_FP8: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -1072,6 +1074,7 @@ def _triton_adjoint_paged_attn_int8_decode_kernel(
     HEAD_DIM: tl.constexpr,
     SOFTCAP: tl.constexpr,
     SLIDING_WINDOW: tl.constexpr,
+    IS_FP8: tl.constexpr = False,
 ):
     """Fused INT8/FP8 Adjoint PagedAttention decode kernel with Split-KV and delta caching."""
     cur_batch = tl.program_id(0)
@@ -1135,7 +1138,7 @@ def _triton_adjoint_paged_attn_int8_decode_kernel(
                 + offs_n[:, None] * stride_kn
                 + offs_d[None, :] * stride_kd
             )
-            k_q = tl.load(k_ptrs, mask=kv_mask, other=0).to(tl.float32)
+            k_q = tl.load(k_ptrs, mask=kv_mask, other=0.0 if IS_FP8 else 0).to(tl.float32)
 
             k_scale_ptrs = (
                 K_scale_ptr
@@ -1169,7 +1172,7 @@ def _triton_adjoint_paged_attn_int8_decode_kernel(
                 + offs_n[:, None] * stride_vn
                 + offs_d[None, :] * stride_vd
             )
-            v_q = tl.load(v_ptrs, mask=kv_mask, other=0).to(tl.float32)
+            v_q = tl.load(v_ptrs, mask=kv_mask, other=0.0 if IS_FP8 else 0).to(tl.float32)
 
             v_scale_ptrs = (
                 V_scale_ptr
@@ -1266,6 +1269,8 @@ def triton_adjoint_paged_attention_int8(
 
     out = torch.empty_like(q_in)
     splits = num_splits if num_splits is not None else _choose_num_splits(batch_size, num_heads, max_blocks, q.device)
+    fp8_dt = getattr(torch, "float8_e4m3fn", None)
+    is_fp8 = bool(fp8_dt is not None and k_pool.dtype == fp8_dt)
 
     with torch.cuda.device(q.device):
         if splits == 1:
@@ -1293,6 +1298,7 @@ def triton_adjoint_paged_attention_int8(
                 num_total_blocks=max_blocks, num_heads=num_heads, num_kv_heads=num_kv_heads,
                 NUM_SPLITS=1, BLOCK_SIZE=block_size, HEAD_DIM=head_dim,
                 SOFTCAP=float(attn_logit_softcapping), SLIDING_WINDOW=int(sliding_window),
+                IS_FP8=is_fp8,
                 num_warps=4, num_stages=2,
             )
         else:
@@ -1321,6 +1327,7 @@ def triton_adjoint_paged_attention_int8(
                 num_total_blocks=max_blocks, num_heads=num_heads, num_kv_heads=num_kv_heads,
                 NUM_SPLITS=splits, BLOCK_SIZE=block_size, HEAD_DIM=head_dim,
                 SOFTCAP=float(attn_logit_softcapping), SLIDING_WINDOW=int(sliding_window),
+                IS_FP8=is_fp8,
                 num_warps=4, num_stages=2,
             )
             _triton_splitkv_reduce_kernel[(batch_size, num_heads)](

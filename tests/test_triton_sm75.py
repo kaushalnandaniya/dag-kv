@@ -121,8 +121,18 @@ def test_turing_sm75_shared_memory_limits():
         (_triton_adjoint_paged_attn_decode_kernel, "paged_attn"),
         (_triton_sparse_bridge_micro_prefill_kernel, "sparse_bridge"),
     ]:
-        assert len(kernel_obj.cache[0]) > 0, f"Kernel {name} was not compiled in previous tests"
-        for key, compiled in kernel_obj.cache[0].items():
+        # Triton <= 3.1 stores compiled binaries in `.cache[dev_idx]`;
+        # Triton >= 3.3 stores them in `.device_caches[dev_idx][0]`.
+        if hasattr(kernel_obj, "cache"):
+            entries = list(kernel_obj.cache[0].values())
+        elif hasattr(kernel_obj, "device_caches"):
+            dc = kernel_obj.device_caches.get(0)
+            cache_dict = dc[0] if isinstance(dc, tuple) else (dc or {})
+            entries = list(cache_dict.values())
+        else:
+            entries = []
+        assert len(entries) > 0, f"Kernel {name} was not compiled in previous tests"
+        for compiled in entries:
             meta = getattr(compiled, "metadata", None)
             shared = getattr(meta, "shared", getattr(compiled, "shared", 0))
             assert shared <= 65536, f"Kernel {name} exceeds 64KB shared memory: {shared} bytes"

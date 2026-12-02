@@ -192,10 +192,10 @@ class DAGKVEngine(ABC):
         return self.config.num_attention_heads
 
     def _get_num_kv_heads(self) -> int:
-        return getattr(self.config, "num_key_value_heads", self.config.num_attention_heads)
+        return getattr(self.config, "num_key_value_heads", None) or self.config.num_attention_heads
 
     def _get_head_dim(self) -> int:
-        return getattr(self.config, "head_dim", self.config.hidden_size // self.num_heads)
+        return getattr(self.config, "head_dim", None) or (self.config.hidden_size // self.num_heads)
 
     def _get_rope_base(self) -> float:
         theta = getattr(self.config, "rope_theta", None)

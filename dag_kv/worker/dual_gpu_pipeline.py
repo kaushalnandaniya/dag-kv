@@ -51,7 +51,7 @@ class AsyncCanonicalChunkPrefiller:
         self.num_layers = self.config.num_hidden_layers
         self.num_heads = self.config.num_attention_heads
         self.num_kv_heads = self.config.num_key_value_heads
-        self.head_dim = getattr(self.config, "head_dim", self.config.hidden_size // self.num_heads)
+        self.head_dim = getattr(self.config, "head_dim", None) or (self.config.hidden_size // self.num_heads)
         self.sm_scale = 1.0 / math.sqrt(self.head_dim)
 
         self.canonicalizer = SinkCanonicalizer(
