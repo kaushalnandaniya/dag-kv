@@ -30,7 +30,7 @@ DEFAULT_DOCS = {
     "Doc A (Alpha Passkey)": "Log Section A: Coastal station barometric pressure remained steady. The PASSKEY_ALPHA value is 849201. Seasonal winds were nominal.",
     "Doc B (Beta Passkey)": "Log Section B: Northern telemetry buoys reported clear skies. The PASSKEY_BETA value is 371654. Tide gauges stayed within bounds.",
     "Doc C (Architecture)": "Log Section C: DAG-KV stores physical KV blocks read-only and applies Query-Side Adjoint RoPE R(-Delta_b) directly in SRAM registers.",
-    "Doc D (Quantization)": "Log Section D: K8V4 keeps INT8 keys and Group-32 INT4 values for 3.4x VRAM compression with fused Triton dequantization.",
+    "Doc D (Quantization)": "Log Section D: K8V4 keeps INT8 keys and Group-32 INT4 values for 2.53x VRAM compression with fused Triton dequantization.",
 }
 
 DEFAULT_CODE = '''def compute_delta(global_pos: int, canonical_pos: int) -> int:

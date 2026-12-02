@@ -54,8 +54,8 @@ def render_frame(phase: int, t: float) -> Image.Image:
 
     # Panel frames
     for px, title, border in [
-        (0.03, "Standard Prefix Cache (vLLM APC / Radix)", "#EF4444" if phase >= 1 else "#475569"),
-        (0.52, "DAG-KV v0.4.0 (Adjoint RoPE + K8V4)", "#10B981"),
+        (0.03, "Standard Prefix Cache (vLLM 0.34 / SGLang 1.0)", "#EF4444" if phase >= 1 else "#475569"),
+        (0.52, "DAG-KV (Adjoint RoPE + K8V4 / FP8 / MLA)", "#10B981"),
     ]:
         panel = FancyBboxPatch(
             (px, 0.36), 0.45, 0.48,
@@ -63,10 +63,10 @@ def render_frame(phase: int, t: float) -> Image.Image:
             facecolor="#1E293B", edgecolor=border, linewidth=1.8,
         )
         ax.add_patch(panel)
-        ax.text(px + 0.225, 0.81, title, color="#F8FAFC", fontsize=11, fontweight="bold", ha="center", va="center")
+        ax.text(px + 0.225, 0.81, title, color="#F8FAFC", fontsize=10.4, fontweight="bold", ha="center", va="center")
 
     order = ["Sys", "Doc_A", "Doc_B", "Doc_C"] if phase == 0 else ["Sys", "Doc_C", "Doc_A", "Doc_B"]
-    deltas = ["0", "0", "0", "0"] if phase == 0 else ["0", "-2K", "+1K", "+1K"]
+    deltas = ["0", "0", "0", "0"] if phase == 0 else ["0", "-6K", "+3K", "+3K"]
 
     # Draw Left Panel (Standard Prefix Cache)
     for i, name in enumerate(order):
@@ -78,10 +78,11 @@ def render_frame(phase: int, t: float) -> Image.Image:
         _draw_box(ax, bx, 0.61, 0.088, 0.145, name, sub, face, edge)
 
     prefix_hit = 100 if phase == 0 else int(max(0, 100 * (1.0 - min(1.0, t * 1.4)))) if phase == 1 else 0
-    prefix_ms = 210 if phase == 0 else int(210 + 850 * min(1.0, t * 1.3)) if phase == 1 else 1060
+    vllm_ms = 26 if phase == 0 else int(26 + 461 * min(1.0, t * 1.3)) if phase == 1 else 487
+    sg_ms = 21 if phase == 0 else int(21 + 417 * min(1.0, t * 1.3)) if phase == 1 else 438
     ax.text(0.050, 0.52, f"Doc Cache Hit:  {prefix_hit}%", color="#F87171" if prefix_hit < 50 else "#34D399",
             fontsize=11.0, fontweight="bold", va="center")
-    ax.text(0.050, 0.44, f"Prefill TTFT (2.7K):  {prefix_ms} ms", color="#E2E8F0", fontsize=10.2, va="center")
+    ax.text(0.050, 0.44, f"H200 14B (9.2K):  {vllm_ms} ms vLLM | {sg_ms} ms SGLang", color="#E2E8F0", fontsize=9.4, va="center")
     # Hit bar
     ax.add_patch(FancyBboxPatch((0.285, 0.502), 0.165, 0.036, boxstyle="round,pad=0.002", facecolor="#0F172A", edgecolor="#475569"))
     if prefix_hit > 0:
@@ -95,7 +96,8 @@ def render_frame(phase: int, t: float) -> Image.Image:
         _draw_box(ax, bx, 0.61, 0.088, 0.145, name, sub, "#065F46", "#34D399")
 
     ax.text(0.540, 0.52, "Doc Cache Hit:  100%", color="#34D399", fontsize=11.0, fontweight="bold", va="center")
-    ax.text(0.540, 0.44, "Stitch + Prefill TTFT:  205 ms (5.16x faster)", color="#38BDF8", fontsize=10.2, fontweight="bold", va="center")
+    dag_txt = "H200 14B (9.2K):  34 ms (Prefix Bypass)" if phase == 0 else "H200 14B (9.2K):  102 ms (4.77x vLLM | 4.29x SGLang)"
+    ax.text(0.540, 0.44, dag_txt, color="#38BDF8", fontsize=9.1, fontweight="bold", va="center")
     ax.add_patch(FancyBboxPatch((0.775, 0.502), 0.165, 0.036, boxstyle="round,pad=0.002", facecolor="#10B981", edgecolor="#34D399"))
 
     # Bottom Panel: Layer-1 LSE alpha_i Bridge Heatmap
@@ -106,8 +108,8 @@ def render_frame(phase: int, t: float) -> Image.Image:
     )
     ax.add_patch(bot)
     ax.text(0.50, 0.286,
-            "Layer-1 LSE Bound alpha_i  |  Gold = 4.0% Submodular Bridge Tokens -> CoW Shadow Blocks (96% Read-Only)",
-            color="#F8FAFC", fontsize=9.3, fontweight="bold", ha="center", va="center")
+            "Layer-1 Q1 LSE Bound alpha_i  |  Gold = 4.0% -> 1.5% Submodular Bridge Tokens -> CoW Shadow Blocks (96%+ Read-Only)",
+            color="#F8FAFC", fontsize=8.9, fontweight="bold", ha="center", va="center")
 
     rng = np.random.RandomState(7)
     n_tok = 72

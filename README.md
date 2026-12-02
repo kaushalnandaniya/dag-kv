@@ -34,6 +34,7 @@ DAG-KV stores document and AST-symbol KV blocks in a **100% read-only, zero-copy
 
 ## Latest News
 
+- **`v0.7.1` Released** ([Changelog](https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md)): PEP 561 `py.typed` typing marker, full PyPI package metadata, `CITATION.cff`, dedicated [Benchmarks Docs](https://kaushalnandaniya.github.io/dag-kv/benchmarks/), and automated Ruff lint + packaging CI gates.
 - **`v0.7.0` Released** ([Release Notes](https://github.com/kaushalnandaniya/dag-kv/blob/main/docs/launch_post.md) · [Changelog](https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md)):
   - **Beats live `vLLM 0.34.0` APC (`4.77×`/`4.00×`) and `SGLang 1.0.0` RadixAttention (`4.29×`/`3.42×`)** on H200 `Qwen2.5-14B` permuted prompts (`3/3 EM`), while matching SGLang within `0.47 ms` on `18.5K` prefix hits.
   - **Outperforms CacheBlend-15%** on standardized real **LongBench (`N=111`)** (`40.70` vs `40.36` macro avg) at **`2.10×` lower TTFT** (`4.65×` faster than Dense Oracle).
@@ -109,10 +110,10 @@ dag-kv mcp --model Qwen/Qwen2.5-3B-Instruct --quantization k8v4
 
 ---
 
-## Headline Benchmarks (`v0.7.0`)
+## Headline Benchmarks (`v0.7`)
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/kaushalnandaniya/dag-kv/main/assets/dag_kv_v1_flagship.png" alt="DAG-KV v0.7.0 Flagship Evaluation on NVIDIA H200 NVL and RTX PRO 6000 Blackwell" width="96%" />
+  <img src="https://raw.githubusercontent.com/kaushalnandaniya/dag-kv/main/assets/dag_kv_v1_flagship.png" alt="DAG-KV v0.7 Flagship Evaluation on NVIDIA H200 NVL and RTX PRO 6000 Blackwell" width="96%" />
 </div>
 
 ### Live 3-Way H200 Head-to-Head (`vLLM 0.34.0` vs. `SGLang 1.0.0` vs. `DAG-KV`)
@@ -128,7 +129,7 @@ dag-kv mcp --model Qwen/Qwen2.5-3B-Instruct --quantization k8v4
 
 ### LongBench vs. CacheBlend, `Qwen2.5-32B`, Real `DeepSeek-V2-Lite` MLA & `100GbE RoCE RDMA`
 
-| Evaluation Suite (`H200 NVL` & `RTX PRO 6000 Blackwell`) | Baseline | **DAG-KV (`v0.7.0`)** | Verified Gain / Fidelity |
+| Evaluation Suite (`H200 NVL` & `RTX PRO 6000 Blackwell`) | Baseline | **DAG-KV (`v0.7`)** | Verified Gain / Fidelity |
 |---|---:|---:|---|
 | **LongBench Macro Avg (`N=111`, 4 tasks, `Qwen2.5-14B`)** | Dense `410.3 ms` (`43.69`) / CB-15% `185.7 ms` (`40.36`) | **`88.3 ms` (`40.70`)** | **Beats CB-15% @ `2.10×` faster / `4.65×` vs Dense** |
 | **`Qwen2.5-32B` (64 GB) Permuted `8.4K` / `33.8K` (FP8)** | `1,199.6` / `6,741.3 ms` (Dense) | **`119.6` / `963.7 ms`** | **`10.03×` / `7.00×` faster \| `3/3 EM`** |
