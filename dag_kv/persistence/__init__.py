@@ -4,8 +4,14 @@ from .async_prefetch import AsyncTierPrefetcher
 from .disk_cache import DiskKVCache
 from .pinned_cpu_pool import PinnedCPUPool
 from .rdma_store import (
+    BinaryStreamKVServer,
+    BinaryStreamKVStore,
+    NCCLRDMAKVStore,
     NIXLRDMAKVStore,
+    configure_nccl_rdma_env,
     detect_best_rdma_transport,
+    detect_rdma_hcas,
+    is_nccl_rdma_available,
     is_nixl_available,
     is_ucx_available,
 )
@@ -28,7 +34,13 @@ __all__ = [
     "S3KVStore",
     "DAGKVCacheNodeServer",
     "NIXLRDMAKVStore",
+    "BinaryStreamKVServer",
+    "BinaryStreamKVStore",
+    "NCCLRDMAKVStore",
+    "configure_nccl_rdma_env",
     "detect_best_rdma_transport",
+    "detect_rdma_hcas",
+    "is_nccl_rdma_available",
     "is_nixl_available",
     "is_ucx_available",
     "WIRE_SCHEMA_VERSION",

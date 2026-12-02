@@ -58,10 +58,21 @@ DAG-KV aims to make **position-decoupled, order-invariant KV caching** a standar
 
 ---
 
-## Future Hardware & Scale Milestones (`v1.0.0+`)
+## Shipped — `v0.7.0` (External Baselines, DeepSeek-V2-Lite MLA, 32B Scaling, vLLM v1 & 100GbE RoCE RDMA)
+- [x] **Standardized Real LongBench (`N=111`) vs. CacheBlend HKVD `15%` (`benchmarks/bench_longbench_cacheblend.py`):** Evaluated on `Qwen2.5-14B-Instruct` (K8V4) across HotpotQA, 2WikiMultihopQA, MuSiQue, and RepoBench-P on NVIDIA H200 — DAG-KV (`4% → 1.5%`) achieves **`40.70` macro avg**, outperforming CacheBlend-15% (`40.36`) at **`2.10×` lower TTFT** (`88.3 ms` vs. `185.7 ms`; up to `3.70×` faster on MuSiQue) and **`4.65×` faster than Dense Oracle** (`410.3 ms`; up to `10.06×` on MuSiQue)
+- [x] **Live 3-Way H200 Production Head-to-Head (`vLLM 0.34.0` APC vs. `SGLang 1.0.0` RadixAttention vs. DAG-KV):** DAG-KV outperforms live `SGLang 1.0.0` (FA3 + FlashInfer + Prefill CUDA Graphs) by **`2.27×–2.76×`** on `Qwen2.5-3B` and **`4.29×` (`9.2K`) / `3.42×` (`18.5K`)** on `Qwen2.5-14B` permuted RULER (`3/3 EM`), while matching SGLang within `0.47 ms` on `18.5K` same-order prefix hits (`25.04 ms` vs `24.57 ms`)
+- [x] **Native `vLLM v1` (`0.8+`/`0.34.0`) Plugin Upgrade & Live GPU Verification:** Upgraded `DAGKVvLLMConnector` to full 7-method `KVConnectorBase_V1` lifecycle + `DAGKVConnectorMetadata` and `DAGKVvLLMAttentionBackend` to `vllm.v1.attention.backend.AttentionBackend` + `DAGKVAttentionMetadataBuilder` — verified live on H200 `vLLM 0.34.0` (`0.0` KV roundtrip max diff, `0.000488` AttentionImpl parity)
+- [x] **Live 2-Node 100GbE RoCE Direct RDMA (`NCCLRDMAKVStore` + `BinaryStreamKVStore`):** Benchmarked live over physical Broadcom Thor `100 Gb/s` RoCE NICs (`bnxt_re0`, GID 0) from Hopper H200 (`gpunode2`) → Blackwell RTX PRO 6000 (`gpunode1`): **`10.44 GB/s` (`83.50 Gbps`, `91.8%` of `91.0 Gbps` `ib_write_bw` ceiling, `107×` faster than HTTP, bit-exact checksum verified)**
+- [x] **Real `DeepSeek-V2-Lite-Chat` Absorbed MLA Engine (`DeepSeekMLADAGKVEngine`):** Full end-to-end absorbed-weight `W_UK`/`W_UV` MLA engine with isometric interleaved-to-half RoPE permutation, Triton MLA decode, and **Latent-Space Query-Guided CoW MLA Bridge Repair** — **`8.89×` native KV compression**, **`3/3 (100%)` EM** on permuted 6-doc RAG (vs `1/3` isolated `0%`), and **`8.48×` faster prefill at `32.0K`** (`199.8 ms` vs `1,695.1 ms`)
+- [x] **32B-Class Single-H200 Scaling (`Qwen/Qwen2.5-32B-Instruct`, 64 GB FP16):** Native FP8 reaches **`10.03×` (`8.4K`)**, **`8.09×` (`17.0K`)**, and **`7.00×` (`33.8K`: `963.7 ms` vs `6,741.3 ms`)** with `3/3 (100%)` EM on every context length, plus **`242.0 tok/s` (`6.50×`, `40` accepted draft tokens, 100% lossless)** Prompt-Lookup speculative decoding
+- [x] **Camera-Ready arXiv LaTeX Preprint & Launch Kit:** Compiled 10-page arXiv PDF (`paper/dag_kv_arxiv_preprint.pdf`), upload-ready tarball (`paper/dag_kv_arxiv.tar.gz`), refreshed ReportLab PDF (`paper/dag_kv_paper.pdf`), `CHANGELOG.md`, `docs/launch_post.md`, and Hugging Face Spaces `demo/requirements.txt`
+
+---
+
+## Future Hardware & Ecosystem Milestones (`v1.0.0+`)
 - [ ] **Apple Silicon M2/M3/M4 Physical Profiling:** Direct hardware benchmarking of `mlx_backend.py` on physical Apple Silicon machines
-- [ ] **Multi-Node InfiniBand / RoCE RDMA NIC Profiling:** Profiling `NIXLRDMAKVStore` directly over physical InfiniBand/RoCE (`bnxt_re` / `mlx5`) with `nixl` / `ucx-py`
-- [ ] **Additional External Baselines:** 64K–128K LongBench / RepoBench apples-to-apples comparisons against SGLang RadixAttention and CacheBlend
+- [ ] **128K–256K Ultra-Long Ring/Context-Parallel Adjoint Attention:** Extending Split-KV and RoCE RDMA fabrics to multi-node context parallelism
+- [ ] **Upstream PRs & Native Framework Packages:** Official `vllm-dag-kv` and `sglang-dag-kv` community plugin releases
 
 ---
 

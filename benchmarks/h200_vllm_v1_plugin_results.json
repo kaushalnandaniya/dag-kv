@@ -1,0 +1,11 @@
+{
+  "gpu": "NVIDIA H200 NVL MIG 1g.18gb",
+  "vllm_version": "0.34.0",
+  "register_ok": true,
+  "subclasses_KVConnectorBase_V1": true,
+  "subclasses_v1_AttentionBackend": true,
+  "v1_matched_tokens": 32,
+  "v1_kv_roundtrip_max_diff": 0.0,
+  "v1_attention_backend_max_diff": 0.000488,
+  "status": "PASSED"
+}

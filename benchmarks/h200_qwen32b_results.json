@@ -1,0 +1,100 @@
+{
+  "gpu": "NVIDIA H200 NVL",
+  "sm": "9.0",
+  "qwen25_32b": {
+    "model": "Qwen/Qwen2.5-32B-Instruct",
+    "ruler_by_ctx": {
+      "4096": {
+        "actual_tokens": 4287,
+        "dense_hf_ttft_ms": 576.09,
+        "dag_kv": {
+          "fp8": {
+            "same_order_bypass_ms": 72.66,
+            "bypass_speedup_x": 7.9,
+            "permuted_ttft_ms": 71.06,
+            "speedup_vs_dense_x": 8.11,
+            "em": "3/3"
+          },
+          "k8v4": {
+            "same_order_bypass_ms": 77.05,
+            "bypass_speedup_x": 7.5,
+            "permuted_ttft_ms": 75.39,
+            "speedup_vs_dense_x": 7.64,
+            "em": "3/3"
+          }
+        }
+      },
+      "8192": {
+        "actual_tokens": 8445,
+        "dense_hf_ttft_ms": 1199.57,
+        "dag_kv": {
+          "fp8": {
+            "same_order_bypass_ms": 138.87,
+            "bypass_speedup_x": 8.6,
+            "permuted_ttft_ms": 119.63,
+            "speedup_vs_dense_x": 10.03,
+            "em": "3/3"
+          },
+          "k8v4": {
+            "same_order_bypass_ms": 151.18,
+            "bypass_speedup_x": 7.9,
+            "permuted_ttft_ms": 128.73,
+            "speedup_vs_dense_x": 9.32,
+            "em": "3/3"
+          }
+        }
+      },
+      "16384": {
+        "actual_tokens": 16950,
+        "dense_hf_ttft_ms": 2705.01,
+        "dag_kv": {
+          "fp8": {
+            "same_order_bypass_ms": 390.36,
+            "bypass_speedup_x": 6.9,
+            "permuted_ttft_ms": 334.42,
+            "speedup_vs_dense_x": 8.09,
+            "em": "3/3"
+          },
+          "k8v4": {
+            "same_order_bypass_ms": 409.13,
+            "bypass_speedup_x": 6.6,
+            "permuted_ttft_ms": 353.89,
+            "speedup_vs_dense_x": 7.64,
+            "em": "3/3"
+          }
+        }
+      },
+      "32768": {
+        "actual_tokens": 33771,
+        "dense_hf_ttft_ms": 6741.32,
+        "dag_kv": {
+          "fp8": {
+            "same_order_bypass_ms": 1054.17,
+            "bypass_speedup_x": 6.4,
+            "permuted_ttft_ms": 963.73,
+            "speedup_vs_dense_x": 7.0,
+            "em": "3/3"
+          },
+          "k8v4": {
+            "same_order_bypass_ms": 1092.85,
+            "bypass_speedup_x": 6.2,
+            "permuted_ttft_ms": 1028.52,
+            "speedup_vs_dense_x": 6.55,
+            "em": "3/3"
+          }
+        }
+      }
+    },
+    "speculative": {
+      "standard_decode_ms": 1289.88,
+      "standard_tok_s": 37.2,
+      "speculative_decode_ms": 198.33,
+      "speculative_tok_s": 242.0,
+      "speedup_x": 6.5,
+      "lossless_token_match": true,
+      "accepted_draft_tokens": 40,
+      "total_draft_tokens": 0,
+      "tokens_per_step": 1.0
+    }
+  }
+}

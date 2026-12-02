@@ -2,7 +2,7 @@
 
 ## Zero-Fork vLLM Plugin (`vllm.general_plugins`)
 
-Installing `dag-kv` automatically registers the `vllm.general_plugins` entry point (`dag_kv.integrations.vllm_plugin:register`). When vLLM boots and runs `vllm.plugins.load_general_plugins()`, `DAGKVvLLMConnector` (subclassing vLLM's `KVConnectorBase`) is auto-registered for both **vLLM v0 (`0.6.x`)** and **vLLM v1**:
+Installing `dag-kv` automatically registers the `vllm.general_plugins` entry point (`dag_kv.integrations.vllm_plugin:register`). When vLLM boots and runs `vllm.plugins.load_general_plugins()`, `DAGKVvLLMConnector` (subclassing `KVConnectorBase_V1` on vLLM `0.8+`/`0.34.0` with full 7-method lifecycle and `KVConnectorBase` on vLLM `0.6.x`) and `DAGKVvLLMAttentionBackend` (`vllm.v1.attention.backend.AttentionBackend`) are auto-registered and live GPU-verified on NVIDIA H200 (`vllm 0.34.0`: `0.0` KV roundtrip diff, `0.000488` attention diff):
 
 ```bash
 pip install dag-kv

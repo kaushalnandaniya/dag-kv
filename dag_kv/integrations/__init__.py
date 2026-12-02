@@ -12,6 +12,8 @@ from .vllm import (
 )
 from .vllm_plugin import (
     DAGKVAttentionMetadata,
+    DAGKVAttentionMetadataBuilder,
+    DAGKVConnectorMetadata,
     DAGKVvLLMAttentionBackend,
     DAGKVvLLMAttentionImpl,
     DAGKVvLLMConnector,
@@ -30,7 +32,9 @@ __all__ = [
     "DAGKVvLLMAttentionAdapter",
     "DAGKVvLLMKVConnector",
     "DAGKVvLLMConnector",
+    "DAGKVConnectorMetadata",
     "DAGKVAttentionMetadata",
+    "DAGKVAttentionMetadataBuilder",
     "DAGKVvLLMAttentionImpl",
     "DAGKVvLLMAttentionBackend",
     "get_vllm_attention_backend",

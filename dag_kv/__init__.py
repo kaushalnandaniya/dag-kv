@@ -1,6 +1,6 @@
 """DAG-KV: Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE & LSE-Bounded Sparse Bridge Repair."""
 
-__version__ = "0.6.2"
+__version__ = "0.7.0"
 
 from .chunkers.ast_chunker import ASTCodeChunker, ASTDeltaCache, DeltaSyncStats
 from .chunkers.document_chunker import MarkdownChunker, SlidingDocumentChunker
@@ -29,6 +29,8 @@ from .integrations.vllm import (
 )
 from .integrations.vllm_plugin import (
     DAGKVAttentionMetadata,
+    DAGKVAttentionMetadataBuilder,
+    DAGKVConnectorMetadata,
     DAGKVvLLMAttentionBackend,
     DAGKVvLLMAttentionImpl,
     DAGKVvLLMConnector,
@@ -46,6 +48,7 @@ from .models.auto_engine import AutoDAGKVEngine
 from .models.base_engine import DAGKVEngine
 from .models.cuda_graph_runner import CUDAGraphDecodeRunner
 from .models.deepseek_engine import DeepSeekDAGKVEngine, adjoint_mla_paged_attention
+from .models.deepseek_mla_engine import DeepSeekMLADAGKVEngine, adjoint_mla_prefill_attention
 from .models.gemma_engine import Gemma2DAGKVEngine
 from .models.llama_engine import LlamaDAGKVEngine
 from .models.mistral_engine import MistralDAGKVEngine
@@ -58,8 +61,14 @@ from .persistence.async_prefetch import AsyncTierPrefetcher
 from .persistence.disk_cache import DiskKVCache
 from .persistence.pinned_cpu_pool import PinnedCPUPool
 from .persistence.rdma_store import (
+    BinaryStreamKVServer,
+    BinaryStreamKVStore,
+    NCCLRDMAKVStore,
     NIXLRDMAKVStore,
+    configure_nccl_rdma_env,
     detect_best_rdma_transport,
+    detect_rdma_hcas,
+    is_nccl_rdma_available,
     is_nixl_available,
     is_ucx_available,
 )
@@ -116,7 +125,9 @@ __all__ = [
     "DAGKVvLLMAttentionAdapter",
     "DAGKVvLLMKVConnector",
     "DAGKVvLLMConnector",
+    "DAGKVConnectorMetadata",
     "DAGKVAttentionMetadata",
+    "DAGKVAttentionMetadataBuilder",
     "DAGKVvLLMAttentionImpl",
     "DAGKVvLLMAttentionBackend",
     "get_vllm_attention_backend",
@@ -135,7 +146,9 @@ __all__ = [
     "MistralDAGKVEngine",
     "Gemma2DAGKVEngine",
     "DeepSeekDAGKVEngine",
+    "DeepSeekMLADAGKVEngine",
     "adjoint_mla_paged_attention",
+    "adjoint_mla_prefill_attention",
     "ShardedDAGKVEngine",
     "TensorParallelDAGKVEngine",
     "is_otel_available",
@@ -151,7 +164,13 @@ __all__ = [
     "S3KVStore",
     "DAGKVCacheNodeServer",
     "NIXLRDMAKVStore",
+    "BinaryStreamKVServer",
+    "BinaryStreamKVStore",
+    "NCCLRDMAKVStore",
+    "configure_nccl_rdma_env",
     "detect_best_rdma_transport",
+    "detect_rdma_hcas",
+    "is_nccl_rdma_available",
     "is_nixl_available",
     "is_ucx_available",
     "ContinuousBatchingScheduler",

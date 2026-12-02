@@ -1,0 +1,58 @@
+{
+  "gpu": "NVIDIA H200 NVL",
+  "sglang_version": "1.0.0",
+  "models": {
+    "Qwen/Qwen2.5-3B-Instruct": {
+      "ruler_by_ctx": {
+        "4096": {
+          "actual_tokens": 4153,
+          "same_order_ttft_ms": 28.35,
+          "permuted_ttft_ms": 53.87,
+          "em": "3/3"
+        },
+        "8192": {
+          "actual_tokens": 8201,
+          "same_order_ttft_ms": 16.79,
+          "permuted_ttft_ms": 103.26,
+          "em": "3/3"
+        },
+        "16384": {
+          "actual_tokens": 16473,
+          "same_order_ttft_ms": 24.57,
+          "permuted_ttft_ms": 263.95,
+          "em": "3/3"
+        }
+      },
+      "ide_edit": {
+        "file": "dag_kv/kernels/pytorch_fallbacks.py",
+        "ttft_ms": 22.5
+      }
+    },
+    "Qwen/Qwen2.5-14B-Instruct": {
+      "ruler_by_ctx": {
+        "4096": {
+          "actual_tokens": 4153,
+          "same_order_ttft_ms": 18.78,
+          "permuted_ttft_ms": 235.92,
+          "em": "3/3"
+        },
+        "8192": {
+          "actual_tokens": 8201,
+          "same_order_ttft_ms": 21.21,
+          "permuted_ttft_ms": 437.92,
+          "em": "3/3"
+        },
+        "16384": {
+          "actual_tokens": 16473,
+          "same_order_ttft_ms": 28.42,
+          "permuted_ttft_ms": 1000.38,
+          "em": "3/3"
+        }
+      },
+      "ide_edit": {
+        "file": "dag_kv/kernels/pytorch_fallbacks.py",
+        "ttft_ms": 68.27
+      }
+    }
+  }
+}

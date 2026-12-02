@@ -1,0 +1,64 @@
+{
+  "producer": {
+    "host": "gpunode2",
+    "gpu": "NVIDIA H200 NVL",
+    "hcas": [
+      {
+        "device": "bnxt_re0",
+        "port": "1",
+        "state": "4: ACTIVE",
+        "rate": "100 Gb/sec (4X EDR)",
+        "link_layer": "Ethernet"
+      }
+    ]
+  },
+  "consumer": {
+    "host": "gpunode1",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "hcas": [
+      {
+        "device": "bnxt_re0",
+        "port": "1",
+        "state": "4: ACTIVE",
+        "rate": "100 Gb/sec (4X EDR)",
+        "link_layer": "Ethernet"
+      }
+    ]
+  },
+  "rdma_hca": "bnxt_re0",
+  "rdma_gid_index": 0,
+  "ib_write_bw_hardware_ceiling_gbps": 91.0,
+  "ib_write_bw_hardware_ceiling_gb_s": 11.375,
+  "http_1gbe_baseline_mb_s": 99.9,
+  "binary_tcp_1gbe": {
+    "payload_mb": 64.0,
+    "median_ms": 604.81,
+    "throughput_mb_s": 105.82
+  },
+  "nccl_roce_100gbe_rdma_sweep": [
+    {
+      "payload_mb": 64,
+      "median_ms": 6.25,
+      "throughput_gb_s": 10.01,
+      "throughput_gbps": 80.08,
+      "bit_exact_checksum": true
+    },
+    {
+      "payload_mb": 128,
+      "median_ms": 12.15,
+      "throughput_gb_s": 10.291,
+      "throughput_gbps": 82.33,
+      "bit_exact_checksum": true
+    },
+    {
+      "payload_mb": 256,
+      "median_ms": 23.96,
+      "throughput_gb_s": 10.437,
+      "throughput_gbps": 83.5,
+      "bit_exact_checksum": true
+    }
+  ],
+  "peak_kv_rdma_gb_s": 10.437,
+  "peak_kv_rdma_gbps": 83.5,
+  "speedup_vs_http_1gbe": 107.0
+}

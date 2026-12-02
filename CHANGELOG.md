@@ -1,0 +1,58 @@
+# Changelog
+
+All notable changes to **DAG-KV** are documented in this file.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
+
+---
+
+## [0.7.0] — External Baselines, Real DeepSeek-V2-Lite MLA, 32B Scaling, vLLM v1 & 100GbE RoCE RDMA
+
+### Added
+- **End-to-End Absorbed-Weight DeepSeek-V2/V3/R1 MLA Engine (`DeepSeekMLADAGKVEngine`):**
+  - Stores only compressed latent `c_kv` (`kv_lora_rank`, 1 MQA head) and decoupled RoPE key `k_pe` (`qk_rope_head_dim`, 1 MQA head) — delivering **8.89× native KV VRAM compression** on real pretrained `deepseek-ai/DeepSeek-V2-Lite-Chat` before any quantization.
+  - Handles DeepSeek-V2 interleaved complex RoPE via exact orthogonal even/odd permutation `P(x) = [x[..., 0::2], x[..., 1::2]]`, dispatching decode directly to `triton_adjoint_mla_paged_attention` (`107×–152×` vs. PyTorch).
+  - Auto-dispatched by `AutoDAGKVEngine.from_model()` whenever `kv_lora_rank > 0` and `kv_a_proj_with_mqa` is present.
+- **Full Modern `vLLM v1` (`0.8+` / `0.34.0`) Plugin Support (`vllm_plugin.py`):**
+  - Subclasses real `KVConnectorBase_V1` implementing all 7 lifecycle hooks (`get_num_new_matched_tokens`, `update_state_after_alloc`, `build_connector_meta`, `start_load_kv`, `wait_for_layer_load`, `save_kv_layer`, `wait_for_save`) alongside `DAGKVConnectorMetadata` and `DAGKVAttentionMetadataBuilder`.
+  - Subclasses real `vllm.v1.attention.backend.AttentionBackend` / `AttentionImpl` supporting both v0 and v1 `forward(layer, query, key, value, kv_cache, attn_metadata, output)` signatures.
+  - Live GPU-verified on NVIDIA H200 NVL with `vllm 0.34.0` (`register_ok=True`, `v1_kv_roundtrip_max_diff=0.0`, `v1_attention_backend_max_diff=0.000488`).
+- **High-Throughput Multi-Node RDMA & Binary Streaming KV Fabric (`rdma_store.py`):**
+  - `NCCLRDMAKVStore`: Zero-copy GPU-to-GPU Direct RoCE/InfiniBand RDMA over `torch.distributed` NCCL (`bnxt_re0` / `mlx5_0`) with `detect_rdma_hcas()` and `configure_nccl_rdma_env()`.
+  - `BinaryStreamKVServer` & `BinaryStreamKVStore`: Persistent-connection zero-copy binary TCP framing implementing `RemoteKVStore` without HTTP/JSON/disk overhead.
+- **Standardized External Baselines & Large-N Benchmarks (`benchmarks/`):**
+  - `bench_longbench_cacheblend.py`: Large-N real LongBench evaluation (HotpotQA, 2WikiMultihopQA, MuSiQue, RepoBench-P) comparing Dense Oracle vs. Isolated Concat vs. CacheBlend-style HKVD (15%) vs. DAG-KV (4%→1.5%).
+  - `bench_h200_sglang_and_vllm_v1.py`: Live 3-way H200 head-to-head comparing `vLLM 0.34.0` APC, `SGLang` RadixAttention, and DAG-KV.
+  - `bench_deepseek_mla_and_32b.py`: Real `DeepSeek-V2-Lite-Chat` MLA & `Qwen2.5-32B-Instruct` H200 scaling suite.
+  - `bench_multinode_rdma_100g.py`: Live 2-node 100GbE RoCE RDMA (`bnxt_re0`) Hopper H200 → Blackwell RTX PRO 6000 KV transfer benchmark.
+- **Production Packaging & Release Assets:**
+  - Compiled arXiv LaTeX PDF and upload-ready `paper/dag_kv_arxiv.tar.gz`.
+  - Hugging Face Spaces ready `demo/requirements.txt` + `demo/README.md` + `demo/app.py`.
+  - `tests/test_v07_flagship.py` regression suite covering all v0.7.0 modules.
+
+---
+
+## [0.6.2] — Flagship Hopper H200 + Blackwell RTX PRO 6000 Validation
+
+### Fixed
+- **Native Hopper (`sm_90`) & Blackwell (`sm_120`) FP8 Triton `3.7.0` Kernels:** Fixed masked-load `fp8e4nv` zero casting (`other=0.0 if IS_FP8 else 0`) and hoisted per-row (`axis=1`) FP8 query scaling inside `if delta != prev_delta:`, achieving `8.2e-4` prefill / `3.1e-5` decode parity and `3/3 (100%)` EM on `Qwen2.5-14B` up to `36.8K`.
+- **`transformers 4.57+` Compatibility:** Guarded `getattr(config, "head_dim", None) or ...` across all engine classes.
+
+### Validated
+- Live H200 NVL (141 GB) head-to-head vs. production `vLLM 0.34.0` APC: **4.77×** (`9.2K`) and **4.00×** (`18.5K`) on `Qwen2.5-14B` (`3/3 EM`), **2.21×** on Live IDE edits (`92.7%` AST reuse), and **1.29×** faster even on `Qwen2.5-3B` `18.5K` same-order prefix hits.
+- `Qwen2.5-14B` Native FP8 `36.8K` scaling (**5.15×** permuted, **71.6×** bypass, `3/3 EM`) and lossless speculative decoding (**352.1 tok/s**, **5.04×**, `39/39` accepted).
+- RTX PRO 6000 Blackwell (`sm_120`, 96 GB) `64K` GQA-SplitKV K8V4 (**33.27 ms**, **1.44×** faster than FP16) and DeepSeek-V3 MLA (**107.3×** at `16K`, `8.01 ms` at `64K`).
+- Live 2-node cross-architecture H200 → Blackwell HTTP KV fabric (`4/4` hits, `99.9 MB/s`, zero prefill).
+
+---
+
+## [0.6.1] — GQA-SplitKV Prefill, Speculative Decoding, Native vLLM Backend & Async RDMA
+- Added GQA-grouped Split-KV tiled prefill (`triton_gqa_prefill.py`), Query-Guided Global LSE (Neural-IDF), Hybrid Prefix-Chain Bypass, Prompt-Lookup Speculative Decoding (`speculative.py`), Batched Ragged Prefill, native `DAGKVvLLMAttentionBackend`, `AsyncTierPrefetcher`, `NIXLRDMAKVStore` (`5.25 GB/s` dual-GPU P2P), and Gradio playground (`demo/app.py`).
+
+## [0.6.0] — Full End-to-End Production Stack
+- Added zero-fork `vllm.general_plugins` connector, fused Triton DeepSeek MLA decode kernel (`152.5×`), in-process Megatron `TP=2` (`TensorParallelDAGKVEngine`), 4-tier Cluster KV Fabric (`dag-kv cache-node`, HTTP/Redis/S3), `SCHEMA_VERSION="1.0"`, OpenTelemetry tracing, Apple Silicon MLX backend, and self-contained arXiv LaTeX bundle.
+
+## [0.5.0] — Adoption & Ecosystem
+- Added static-buffer CUDA Graph decode runner (`2.17×` faster B=1 K8V4 decode), LangChain/LlamaIndex/MCP integrations (`dag-kv mcp`), Tree-sitter multi-language AST chunking, cookbook examples, Colab notebook, Grafana/Docker Compose stack, and MkDocs Material docs site.
+
+## [0.4.0] — Zero-Duplication Pools, Tiled Prefill, Quantized Kernels & Multi-GPU Serving
+- Added pool-backed `CanonicalChunk`, GQA+Split-KV FlashDecoding kernels (`FP16/BF16/FP8/INT8/K8V4/INT4`), tiled batched adjoint prefill (`27×–35×`), exact Layer-1 `Q_1` LSE + submodular pyramid repair, dual-GPU Ping-Pong `ShardedDAGKVEngine`, 3-tier NVMe persistence, and async OpenAI SSE server.

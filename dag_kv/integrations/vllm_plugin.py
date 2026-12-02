@@ -31,39 +31,99 @@ _PLUGIN_REGISTERED = False
 
 
 def _resolve_vllm_kv_base():
-    """Returns vLLM's KVConnectorBase when vLLM is installed, else object."""
+    """Returns vLLM's KVConnectorBase_V1 (vLLM >= 0.8 / 0.34+) or KVConnectorBase (v0), else object."""
+    for mod_path, cls_name in (
+        ("vllm.distributed.kv_transfer.kv_connector.v1.base", "KVConnectorBase_V1"),
+        ("vllm.distributed.kv_transfer.kv_connector.base", "KVConnectorBase"),
+    ):
+        try:
+            mod = __import__(mod_path, fromlist=[cls_name])
+            cls = getattr(mod, cls_name, None)
+            if cls is not None:
+                return cls
+        except Exception:
+            continue
+    return object
+
+
+def _resolve_vllm_kv_metadata_base():
+    """Returns vLLM v1's KVConnectorMetadata base class when installed, else object."""
     try:
-        from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
-        return KVConnectorBase
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+        return KVConnectorMetadata
     except Exception:
         return object
 
 
 _VLLMBase = _resolve_vllm_kv_base()
+_VLLMKVMetaBase = _resolve_vllm_kv_metadata_base()
+
+
+@dataclass
+class DAGKVConnectorMetadata(_VLLMKVMetaBase):  # type: ignore[misc]
+    """vLLM v1 KVConnectorMetadata payload carrying per-request canonical chunk bindings."""
+
+    requests_to_load: Dict[str, List[Tuple[str, List[int]]]] = None  # type: ignore[assignment]
+    requests_to_save: Dict[str, Tuple[str, List[int], List[int]]] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.requests_to_load is None:
+            self.requests_to_load = {}
+        if self.requests_to_save is None:
+            self.requests_to_save = {}
 
 
 class DAGKVvLLMConnector(_VLLMBase):  # type: ignore[misc]
     """Production vLLM KVConnector backed by DAG-KV canonical chunk storage.
 
     Implements BOTH:
-    - vLLM v0 (`KVConnectorBase`) interface: `send_kv_caches_and_hidden_states`,
-      `recv_kv_caches_and_hidden_states`, `close`
-    - vLLM v1 (`KVConnectorBase_V1`) interface: `get_num_new_matched_tokens`,
-      `update_state_after_alloc`, `start_load_kv`, `save_kv_layer`
+    - **vLLM v1 (`0.8+` / `0.34.0` `KVConnectorBase_V1`)** full 7-method lifecycle:
+      `get_num_new_matched_tokens`, `update_state_after_alloc`, `build_connector_meta`,
+      `start_load_kv`, `wait_for_layer_load`, `save_kv_layer`, `wait_for_save`.
+    - **vLLM v0 (`0.6.x` `KVConnectorBase`)** interface:
+      `send_kv_caches_and_hidden_states`, `recv_kv_caches_and_hidden_states`, `close`.
     """
 
     def __init__(
         self,
-        rank: int = 0,
-        local_rank: int = 0,
+        rank: Any = 0,
+        local_rank: Any = 0,
         config: Optional[Any] = None,
         cache_dir: Optional[str] = None,
         block_size: int = 16,
         remote_store: Optional[Any] = None,
+        vllm_config: Optional[Any] = None,
+        role: Optional[Any] = None,
+        kv_cache_config: Optional[Any] = None,
     ):
-        self.rank = rank
-        self.local_rank = local_rank
+        # Detect vLLM v1 constructor signature: (vllm_config, role, kv_cache_config=None)
+        if vllm_config is not None:
+            config = vllm_config
+            resolved_role = role
+            resolved_kv_cfg = kv_cache_config
+            rank = 0
+            local_rank = 0
+        elif not isinstance(rank, int) and rank is not None:
+            # Positional v1 invocation: DAGKVvLLMConnector(vllm_config, role, kv_cache_config)
+            config = rank
+            resolved_role = local_rank if not isinstance(local_rank, int) else role
+            resolved_kv_cfg = kv_cache_config
+            rank = 0
+            local_rank = 0
+        else:
+            resolved_role = role
+            resolved_kv_cfg = kv_cache_config
+
+        self.rank = int(rank) if isinstance(rank, int) else 0
+        self.local_rank = int(local_rank) if isinstance(local_rank, int) else 0
         self.vllm_config = config
+        self._vllm_config = config
+        self._role = resolved_role
+        self._kv_cache_config = resolved_kv_cfg
+        self._connector_metadata: Optional[DAGKVConnectorMetadata] = None
+        self._pending_v1_loads: Dict[str, List[Tuple[str, List[int]]]] = {}
+        self._pending_v1_saves: Dict[str, Tuple[str, List[int], List[int]]] = {}
+        self._loaded_layers: Dict[str, bool] = {}
 
         extra = {}
         if config is not None:
@@ -106,25 +166,235 @@ class DAGKVvLLMConnector(_VLLMBase):  # type: ignore[misc]
         )
         self._closed = False
 
-    # --- vLLM v1 lifecycle delegates ---
+    # --- vLLM v1 (`KVConnectorBase_V1`, 0.8+ / 0.34.0) full 7-method lifecycle ---
 
-    def get_num_new_matched_tokens(self, chunk_token_lists: List[List[int]]):
-        return self.v1_connector.get_num_new_matched_tokens(chunk_token_lists)
+    def _split_tokens_into_chunks(self, token_ids: List[int]) -> List[List[int]]:
+        """Partitions a flat request token list into canonical block-aligned chunks."""
+        if not token_ids:
+            return []
+        # Match whole prompt first if directly cached as a single canonical chunk
+        full_hash = self.plugin.hash_tokens(token_ids)
+        if self.disk_cache.has_chunk(full_hash):
+            return [token_ids]
+        # Otherwise scan block-aligned segments
+        bs = self.block_size
+        return [token_ids[i : i + bs] for i in range(0, len(token_ids), bs)]
 
-    def update_state_after_alloc(self, req_id: str, chunk_hashes_and_blocks: List[Tuple[str, List[int]]]) -> None:
-        self.v1_connector.update_state_after_alloc(req_id, chunk_hashes_and_blocks)
+    def get_num_new_matched_tokens(
+        self,
+        request_or_chunks: Any = None,
+        num_computed_tokens: Optional[int] = None,
+        *,
+        request: Optional[Any] = None,
+        chunk_token_lists: Optional[List[List[int]]] = None,
+    ):
+        """Dual-mode matched-token lookup.
 
-    def start_load_kv(self, req_id: str, kv_caches_by_layer: List[Tuple[torch.Tensor, torch.Tensor]]) -> int:
-        return self.v1_connector.start_load_kv(req_id, kv_caches_by_layer)
+        - Legacy DAG-KV signature: `get_num_new_matched_tokens(chunk_token_lists: List[List[int]])`
+        - vLLM v1 `KVConnectorBase_V1`: `get_num_new_matched_tokens(request, num_computed_tokens) -> (int, bool)`
+        """
+        if chunk_token_lists is not None:
+            return self.v1_connector.get_num_new_matched_tokens(chunk_token_lists)
+        if request is not None:
+            request_or_chunks = request
+        if isinstance(request_or_chunks, list) and num_computed_tokens is None:
+            return self.v1_connector.get_num_new_matched_tokens(request_or_chunks)
+
+        toks = (
+            getattr(request_or_chunks, "all_token_ids", None)
+            or getattr(request_or_chunks, "prompt_token_ids", None)
+            or []
+        )
+        tok_list = list(toks)
+        computed = int(num_computed_tokens or 0)
+        remaining = tok_list[computed:]
+        if not remaining:
+            return 0, False
+        chunks = self._split_tokens_into_chunks(remaining)
+        matched, _ = self.v1_connector.get_num_new_matched_tokens(chunks)
+        return int(matched), False
+
+    def update_state_after_alloc(
+        self,
+        req_or_id: Any = None,
+        blocks_or_pairs: Any = None,
+        num_external_tokens: Optional[int] = None,
+        *,
+        request: Optional[Any] = None,
+        blocks: Optional[Any] = None,
+        req_id: Optional[str] = None,
+        chunk_hashes_and_blocks: Optional[List[Tuple[str, List[int]]]] = None,
+    ) -> None:
+        """Dual-mode post-allocation state update (legacy tuple list or vLLM v1 `Request` + `KVCacheBlocks`)."""
+        if req_id is not None and chunk_hashes_and_blocks is not None:
+            self.v1_connector.update_state_after_alloc(req_id, chunk_hashes_and_blocks)
+            return
+        if request is not None:
+            req_or_id = request
+        if blocks is not None:
+            blocks_or_pairs = blocks
+        if isinstance(req_or_id, str) and num_external_tokens is None:
+            self.v1_connector.update_state_after_alloc(req_or_id, blocks_or_pairs)
+            return
+
+        rid = str(getattr(req_or_id, "request_id", req_or_id))
+        toks = list(
+            getattr(req_or_id, "all_token_ids", None)
+            or getattr(req_or_id, "prompt_token_ids", None)
+            or []
+        )
+        # Extract physical block IDs from vLLM v1 KVCacheBlocks or raw int list
+        if hasattr(blocks_or_pairs, "get_block_ids"):
+            raw_ids = blocks_or_pairs.get_block_ids()
+            phys_ids = list(raw_ids[0]) if raw_ids and isinstance(raw_ids[0], (list, tuple)) else list(raw_ids)
+        elif hasattr(blocks_or_pairs, "blocks"):
+            b0 = blocks_or_pairs.blocks[0] if blocks_or_pairs.blocks else []
+            phys_ids = [int(getattr(b, "block_id", b)) for b in b0]
+        else:
+            phys_ids = [int(x) for x in (blocks_or_pairs or [])]
+
+        if not toks or not phys_ids:
+            return
+
+        ext = int(num_external_tokens or 0)
+        full_hash = self.plugin.hash_tokens(toks)
+        if ext > 0 and self.disk_cache.has_chunk(full_hash):
+            pair = [(full_hash, phys_ids)]
+            self._pending_v1_loads[rid] = pair
+            self.v1_connector.update_state_after_alloc(rid, pair)
+        elif ext > 0:
+            chunks = self._split_tokens_into_chunks(toks)
+            pairs: List[Tuple[str, List[int]]] = []
+            cursor = 0
+            for ch in chunks:
+                n_blk = max(1, (len(ch) + self.block_size - 1) // self.block_size)
+                chash = self.plugin.hash_tokens(ch)
+                if self.disk_cache.has_chunk(chash) and cursor + n_blk <= len(phys_ids):
+                    pairs.append((chash, phys_ids[cursor : cursor + n_blk]))
+                cursor += n_blk
+            if pairs:
+                self._pending_v1_loads[rid] = pairs
+                self.v1_connector.update_state_after_alloc(rid, pairs)
+        else:
+            self._pending_v1_saves[rid] = (full_hash, toks, phys_ids)
+
+    def build_connector_meta(self, scheduler_output: Any) -> DAGKVConnectorMetadata:
+        """vLLM v1 scheduler hook: packages pending loads/saves into `KVConnectorMetadata`."""
+        meta = DAGKVConnectorMetadata(
+            requests_to_load=dict(self._pending_v1_loads),
+            requests_to_save=dict(self._pending_v1_saves),
+        )
+        self._pending_v1_loads.clear()
+        self._pending_v1_saves.clear()
+        self._connector_metadata = meta
+        return meta
+
+    def bind_connector_metadata(self, connector_metadata: Any) -> None:
+        self._connector_metadata = connector_metadata
+
+    def clear_connector_metadata(self) -> None:
+        self._connector_metadata = None
+        self._loaded_layers.clear()
+
+    def start_load_kv(
+        self,
+        forward_context_or_req_id: Any = None,
+        kv_caches_by_layer: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
+        *,
+        forward_context: Optional[Any] = None,
+        req_id: Optional[str] = None,
+        **kwargs: Any,
+    ):
+        """Dual-mode KV loader (legacy `(req_id, kv_caches_by_layer)` or vLLM v1 `(forward_context)`)."""
+        if req_id is not None and kv_caches_by_layer is not None:
+            return self.v1_connector.start_load_kv(req_id, kv_caches_by_layer)
+        if forward_context is not None:
+            forward_context_or_req_id = forward_context
+        if isinstance(forward_context_or_req_id, str) and kv_caches_by_layer is not None:
+            return self.v1_connector.start_load_kv(forward_context_or_req_id, kv_caches_by_layer)
+
+        meta = self._connector_metadata
+        if meta is None or not getattr(meta, "requests_to_load", None):
+            return 0
+
+        # Extract per-layer KV caches from vLLM v1 ForwardContext.no_compile_layers
+        no_compile = getattr(forward_context_or_req_id, "no_compile_layers", None) or {}
+        layer_names = list(no_compile.keys())
+        layer_pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        for lname in layer_names:
+            attn = no_compile[lname]
+            kv_c = getattr(attn, "kv_cache", None)
+            if kv_c is None:
+                continue
+            if isinstance(kv_c, (list, tuple)):
+                kv_c = kv_c[0]
+            if torch.is_tensor(kv_c) and kv_c.ndim >= 5 and kv_c.shape[0] == 2:
+                # View (num_blocks, BS, KVH, D) -> (num_blocks, KVH, BS, D) for DAG-KV block writer
+                layer_pairs.append((kv_c[0].transpose(1, 2), kv_c[1].transpose(1, 2)))
+
+        total_loaded = 0
+        if layer_pairs:
+            for rid, pairs in meta.requests_to_load.items():
+                self.v1_connector.update_state_after_alloc(rid, pairs)
+                total_loaded += self.v1_connector.start_load_kv(rid, layer_pairs)
+        for lname in layer_names:
+            self._loaded_layers[lname] = True
+        return total_loaded
+
+    def wait_for_layer_load(self, layer_name: str) -> None:
+        """vLLM v1 per-layer synchronization barrier (synchronous copy completes in `start_load_kv`)."""
+        self._loaded_layers[layer_name] = True
 
     def save_kv_layer(
         self,
-        chunk_hash: str,
-        token_ids: List[int],
-        physical_block_ids: List[int],
-        kv_caches_by_layer: List[Tuple[torch.Tensor, torch.Tensor]],
+        *args: Any,
+        layer_name: Optional[str] = None,
+        kv_layer: Optional[torch.Tensor] = None,
+        attn_metadata: Optional[Any] = None,
+        chunk_hash: Optional[str] = None,
+        token_ids: Optional[List[int]] = None,
+        physical_block_ids: Optional[List[int]] = None,
+        kv_caches_by_layer: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
+        **kwargs: Any,
     ) -> None:
-        self.v1_connector.save_kv_layer(chunk_hash, token_ids, physical_block_ids, kv_caches_by_layer)
+        """Dual-mode KV saver.
+
+        - Legacy DAG-KV signature: `save_kv_layer(chunk_hash, token_ids, physical_block_ids, kv_caches_by_layer)`
+        - vLLM v1 `KVConnectorBase_V1`: `save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)`
+        """
+        if kv_caches_by_layer is not None or len(args) == 4:
+            ch = args[0] if len(args) >= 1 else chunk_hash
+            toks = args[1] if len(args) >= 2 else token_ids
+            pids = args[2] if len(args) >= 3 else physical_block_ids
+            caches = args[3] if len(args) >= 4 else kv_caches_by_layer
+            assert ch is not None and toks is not None and pids is not None and caches is not None
+            self.v1_connector.save_kv_layer(ch, toks, pids, caches)
+            return
+
+        lname = args[0] if len(args) >= 1 else layer_name
+        kvl = args[1] if len(args) >= 2 else kv_layer
+        # vLLM v1 per-layer capture into in-flight layer buffer, flushed in wait_for_save()
+        if not hasattr(self, "_v1_layer_buffer"):
+            self._v1_layer_buffer: Dict[str, torch.Tensor] = {}
+        if lname is not None and torch.is_tensor(kvl):
+            self._v1_layer_buffer[str(lname)] = kvl
+
+    def wait_for_save(self) -> None:
+        """vLLM v1 hook flushing buffered layer KVs for all pending save requests into DiskKVCache."""
+        meta = self._connector_metadata
+        buf = getattr(self, "_v1_layer_buffer", None)
+        if not meta or not getattr(meta, "requests_to_save", None) or not buf:
+            return
+        layer_pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        for lname in sorted(buf.keys()):
+            kv_c = buf[lname]
+            if kv_c.ndim >= 5 and kv_c.shape[0] == 2:
+                layer_pairs.append((kv_c[0].transpose(1, 2), kv_c[1].transpose(1, 2)))
+        if layer_pairs:
+            for _req_id, (chash, toks, phys_ids) in meta.requests_to_save.items():
+                if not self.disk_cache.has_chunk(chash):
+                    self.v1_connector.save_kv_layer(chash, toks, phys_ids, layer_pairs)
+        buf.clear()
 
     # --- vLLM v0 (0.6.x) KVConnectorBase interface ---
 
@@ -234,15 +504,57 @@ class DAGKVvLLMConnector(_VLLMBase):  # type: ignore[misc]
 # ---------------------------------------------------------------------------
 
 def _resolve_vllm_attn_bases():
-    """Returns (AttentionBackend, AttentionImpl) when vLLM is installed, else (object, object)."""
-    try:
-        from vllm.attention.backends.abstract import AttentionBackend, AttentionImpl
-        return AttentionBackend, AttentionImpl
-    except Exception:
-        return object, object
+    """Returns (AttentionBackend, AttentionImpl) across vLLM v1 (`0.34+`) and v0 (`0.6.x`), else (object, object)."""
+    for mod_path in (
+        "vllm.v1.attention.backend",
+        "vllm.attention.backends.abstract",
+    ):
+        try:
+            mod = __import__(mod_path, fromlist=["AttentionBackend", "AttentionImpl"])
+            ab = getattr(mod, "AttentionBackend", None)
+            ai = getattr(mod, "AttentionImpl", None)
+            if ab is not None and ai is not None:
+                return ab, ai
+        except Exception:
+            continue
+    return object, object
 
 
 _VLLMAttnBackendBase, _VLLMAttnImplBase = _resolve_vllm_attn_bases()
+
+
+class DAGKVAttentionMetadataBuilder:
+    """vLLM v1 `AttentionMetadataBuilder` companion constructing `DAGKVAttentionMetadata`."""
+
+    def __init__(self, kv_cache_spec: Any = None, layer_names: Optional[List[str]] = None, vllm_config: Any = None, device: Any = None):
+        self.kv_cache_spec = kv_cache_spec
+        self.layer_names = layer_names or []
+        self.vllm_config = vllm_config
+        self.device = device
+
+    def build(
+        self,
+        block_tables: torch.Tensor,
+        seq_lens: torch.Tensor,
+        slot_mapping: Optional[torch.Tensor] = None,
+        offset_tables: Optional[torch.Tensor] = None,
+        block_start_tables: Optional[torch.Tensor] = None,
+        valid_lens_tables: Optional[torch.Tensor] = None,
+        query_positions: Optional[torch.Tensor] = None,
+        rope_base: float = 10000.0,
+        inv_freq: Optional[torch.Tensor] = None,
+    ) -> "DAGKVAttentionMetadata":
+        return DAGKVAttentionMetadata(
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            slot_mapping=slot_mapping,
+            offset_tables=offset_tables,
+            block_start_tables=block_start_tables,
+            valid_lens_tables=valid_lens_tables,
+            query_positions=query_positions,
+            rope_base=rope_base,
+            inv_freq=inv_freq,
+        )
 
 
 @dataclass
@@ -319,17 +631,47 @@ class DAGKVvLLMAttentionImpl(_VLLMAttnImplBase):  # type: ignore[misc]
 
     def forward(
         self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: DAGKVAttentionMetadata,
+        *args: Any,
+        query: Optional[torch.Tensor] = None,
+        key: Optional[torch.Tensor] = None,
+        value: Optional[torch.Tensor] = None,
+        kv_cache: Optional[torch.Tensor] = None,
+        attn_metadata: Optional[DAGKVAttentionMetadata] = None,
         k_scale: float = 1.0,
         v_scale: float = 1.0,
         attn_type: str = "decoder",
         output: Optional[torch.Tensor] = None,
+        output_scale: Optional[torch.Tensor] = None,
+        output_block_scale: Optional[torch.Tensor] = None,
+        layer: Optional[Any] = None,
     ) -> torch.Tensor:
-        """Executes Adjoint RoPE attention directly over vLLM's paged KV cache tensor."""
+        """Executes Adjoint RoPE attention directly over vLLM's paged KV cache tensor.
+
+        Supports BOTH:
+        - vLLM v0 signature: `forward(query, key, value, kv_cache, attn_metadata, ...)`
+        - vLLM v1 (`0.34+`) signature: `forward(layer, query, key, value, kv_cache, attn_metadata, output, ...)`
+        """
+        if args:
+            # Distinguish vLLM v1 leading `layer` (non-Tensor) from v0 leading `query` (Tensor)
+            if not torch.is_tensor(args[0]):
+                layer = args[0]
+                rest = args[1:]
+            else:
+                rest = args
+            if len(rest) >= 1 and query is None:
+                query = rest[0]
+            if len(rest) >= 2 and key is None:
+                key = rest[1]
+            if len(rest) >= 3 and value is None:
+                value = rest[2]
+            if len(rest) >= 4 and kv_cache is None:
+                kv_cache = rest[3]
+            if len(rest) >= 5 and attn_metadata is None:
+                attn_metadata = rest[4]
+            if len(rest) >= 6 and output is None and torch.is_tensor(rest[5]):
+                output = rest[5]
+
+        assert query is not None and kv_cache is not None and attn_metadata is not None
         orig_shape = query.shape
         if kv_cache is not None and kv_cache.numel() > 0:
             self._scatter_kv_to_vllm_cache(key, value, kv_cache, getattr(attn_metadata, "slot_mapping", None))
@@ -410,6 +752,10 @@ class DAGKVvLLMAttentionBackend(_VLLMAttnBackendBase):  # type: ignore[misc]
     @staticmethod
     def get_impl_cls() -> Type[DAGKVvLLMAttentionImpl]:
         return DAGKVvLLMAttentionImpl
+
+    @staticmethod
+    def get_builder_cls() -> Type[DAGKVAttentionMetadataBuilder]:
+        return DAGKVAttentionMetadataBuilder
 
     @staticmethod
     def get_metadata_cls() -> Type[DAGKVAttentionMetadata]:

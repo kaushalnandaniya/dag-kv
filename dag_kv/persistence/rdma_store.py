@@ -14,12 +14,59 @@ Implements BOTH:
     safetensors byte serialization completely for multi-GPU / RDMA worker fabrics.
 """
 
+import json
+import os
+from pathlib import Path
+import socket
+import struct
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import torch
 
 from dag_kv.persistence.remote_store import RemoteKVStore, WIRE_SCHEMA_VERSION
+
+
+def detect_rdma_hcas() -> List[Dict[str, Any]]:
+    """Discovers active physical InfiniBand / RoCE RDMA Host Channel Adapters via sysfs."""
+    ib_root = Path("/sys/class/infiniband")
+    if not ib_root.exists():
+        return []
+    hcas: List[Dict[str, Any]] = []
+    try:
+        for hca_dir in sorted(ib_root.iterdir()):
+            ports_dir = hca_dir / "ports"
+            if not ports_dir.exists():
+                continue
+            for port_dir in sorted(ports_dir.iterdir()):
+                state = (port_dir / "state").read_text(encoding="utf-8", errors="ignore").strip() if (port_dir / "state").exists() else ""
+                rate = (port_dir / "rate").read_text(encoding="utf-8", errors="ignore").strip() if (port_dir / "rate").exists() else ""
+                link = (port_dir / "link_layer").read_text(encoding="utf-8", errors="ignore").strip() if (port_dir / "link_layer").exists() else ""
+                if "ACTIVE" in state.upper():
+                    hcas.append({
+                        "device": hca_dir.name,
+                        "port": port_dir.name,
+                        "state": state,
+                        "rate": rate,
+                        "link_layer": link,
+                    })
+    except Exception:
+        pass
+    return hcas
+
+
+def is_nccl_rdma_available() -> bool:
+    """Returns True if CUDA + torch.distributed NCCL + an active RDMA HCA are available."""
+    try:
+        import torch.distributed as dist
+        return (
+            torch.cuda.is_available()
+            and dist.is_available()
+            and dist.is_nccl_available()
+            and len(detect_rdma_hcas()) > 0
+        )
+    except Exception:
+        return False
 
 
 def is_nixl_available() -> bool:
@@ -46,6 +93,8 @@ def detect_best_rdma_transport() -> str:
         return "nixl"
     if is_ucx_available():
         return "ucx"
+    if is_nccl_rdma_available():
+        return "nccl_rdma"
     if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
         return "cuda_p2p"
     return "pinned_shm"
@@ -270,6 +319,8 @@ class NIXLRDMAKVStore(RemoteKVStore):
                 "schema_version": WIRE_SCHEMA_VERSION,
                 "nixl_available": is_nixl_available(),
                 "ucx_available": is_ucx_available(),
+                "nccl_rdma_available": is_nccl_rdma_available(),
+                "rdma_hcas": detect_rdma_hcas(),
                 "num_byte_chunks": len(self._byte_entries),
                 "num_tensor_chunks": len(self._tensor_entries),
                 "hits": self.hits,
@@ -279,3 +330,392 @@ class NIXLRDMAKVStore(RemoteKVStore):
                 "p2p_bytes": self.p2p_bytes,
                 "total_transfer_ms": round(self.total_transfer_ms, 2),
             }
+
+
+# ---------------------------------------------------------------------------
+# Zero-Copy Binary Framing TCP Stream Fabric (`BinaryStreamKVServer/Store`)
+# ---------------------------------------------------------------------------
+
+_BIN_MAGIC = b"DKV1"
+_HDR_FMT = "!4sBIII"  # magic(4), op(1), key_len(4), meta_len(4), payload_len(4)
+_HDR_SIZE = struct.calcsize(_HDR_FMT)
+_OP_PUT = 1
+_OP_GET = 2
+_OP_HAS = 3
+_OP_DEL = 4
+_OP_LIST = 5
+_OP_OK = 0
+_OP_MISS = 254
+_OP_ERR = 255
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytearray:
+    buf = bytearray(n)
+    view = memoryview(buf)
+    recvd = 0
+    while recvd < n:
+        chunk = sock.recv_into(view[recvd:], n - recvd)
+        if chunk == 0:
+            raise ConnectionError("Peer closed BinaryStreamKV connection unexpectedly")
+        recvd += chunk
+    return buf
+
+
+def _tune_socket(sock: socket.socket, buf_bytes: int = 8 * 1024 * 1024) -> None:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, buf_bytes)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, buf_bytes)
+    except Exception:
+        pass
+
+
+class BinaryStreamKVServer:
+    """High-throughput zero-copy binary TCP KV cache server (no HTTP/JSON/disk overhead).
+
+    Uses persistent keep-alive connections with large socket buffers and `memoryview`
+    zero-copy framing directly from RAM/pinned buffers.
+    """
+
+    def __init__(self, host: str = "0.0.0.0", port: int = 0):
+        self.host = host
+        self._entries: Dict[str, Tuple[bytes, bytes]] = {}  # key -> (meta_json_bytes, payload_bytes)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _tune_socket(self._sock)
+        self._sock.bind((host, port))
+        self._sock.listen(64)
+        self._sock.settimeout(0.5)
+        self.port = int(self._sock.getsockname()[1])
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> "BinaryStreamKVServer":
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            _tune_socket(conn)
+            threading.Thread(target=self._serve_conn, args=(conn,), daemon=True).start()
+
+    def _serve_conn(self, conn: socket.socket) -> None:
+        try:
+            while not self._stop.is_set():
+                try:
+                    hdr = _recv_exact(conn, _HDR_SIZE)
+                except ConnectionError:
+                    break
+                magic, op, klen, mlen, plen = struct.unpack(_HDR_FMT, hdr)
+                if magic != _BIN_MAGIC:
+                    break
+                key = bytes(_recv_exact(conn, klen)).decode("utf-8") if klen else ""
+                meta_b = bytes(_recv_exact(conn, mlen)) if mlen else b""
+                payload_b = bytes(_recv_exact(conn, plen)) if plen else b""
+
+                if op == _OP_PUT:
+                    with self._lock:
+                        self._entries[key] = (meta_b, payload_b)
+                    conn.sendall(struct.pack(_HDR_FMT, _BIN_MAGIC, _OP_OK, 0, 0, 0))
+                elif op == _OP_GET:
+                    with self._lock:
+                        ent = self._entries.get(key)
+                    if ent is None:
+                        conn.sendall(struct.pack(_HDR_FMT, _BIN_MAGIC, _OP_MISS, 0, 0, 0))
+                    else:
+                        mb, pb = ent
+                        conn.sendall(struct.pack(_HDR_FMT, _BIN_MAGIC, _OP_OK, 0, len(mb), len(pb)))
+                        if mb:
+                            conn.sendall(mb)
+                        if pb:
+                            conn.sendall(pb)
+                elif op == _OP_HAS:
+                    with self._lock:
+                        exists = key in self._entries
+                    conn.sendall(struct.pack(_HDR_FMT, _BIN_MAGIC, _OP_OK if exists else _OP_MISS, 0, 0, 0))
+                elif op == _OP_DEL:
+                    with self._lock:
+                        removed = self._entries.pop(key, None) is not None
+                    conn.sendall(struct.pack(_HDR_FMT, _BIN_MAGIC, _OP_OK if removed else _OP_MISS, 0, 0, 0))
+                elif op == _OP_LIST:
+                    with self._lock:
+                        keys_b = json.dumps(sorted(self._entries.keys())).encode("utf-8")
+                    conn.sendall(struct.pack(_HDR_FMT, _BIN_MAGIC, _OP_OK, 0, len(keys_b), 0))
+                    conn.sendall(keys_b)
+                else:
+                    conn.sendall(struct.pack(_HDR_FMT, _BIN_MAGIC, _OP_ERR, 0, 0, 0))
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+class BinaryStreamKVStore(RemoteKVStore):
+    """Persistent-connection binary streaming `RemoteKVStore` client for `BinaryStreamKVServer`."""
+
+    def __init__(self, host: str, port: int, namespace: str = "default", timeout: float = 30.0):
+        self.host = host
+        self.port = int(port)
+        self.namespace = namespace
+        self.timeout = float(timeout)
+        self._lock = threading.Lock()
+        self._sock: Optional[socket.socket] = None
+        self.hits = 0
+        self.misses = 0
+        self.puts = 0
+        self.bytes_rx = 0
+        self.bytes_tx = 0
+
+    def _k(self, chunk_id: str) -> str:
+        return f"{self.namespace}:{chunk_id}"
+
+    def _ensure_conn(self) -> socket.socket:
+        if self._sock is None:
+            s = socket.create_connection((self.host, self.port), timeout=self.timeout)
+            _tune_socket(s)
+            self._sock = s
+        return self._sock
+
+    def _rpc(self, op: int, key: str, meta_b: bytes = b"", payload_b: bytes = b"") -> Tuple[int, bytes, bytes]:
+        kb = key.encode("utf-8")
+        hdr = struct.pack(_HDR_FMT, _BIN_MAGIC, op, len(kb), len(meta_b), len(payload_b))
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    s = self._ensure_conn()
+                    s.sendall(hdr)
+                    if kb:
+                        s.sendall(kb)
+                    if meta_b:
+                        s.sendall(meta_b)
+                    if payload_b:
+                        s.sendall(payload_b)
+                    rhdr = _recv_exact(s, _HDR_SIZE)
+                    _, rop, rk, rm, rp = struct.unpack(_HDR_FMT, rhdr)
+                    if rk:
+                        _recv_exact(s, rk)
+                    rmeta = bytes(_recv_exact(s, rm)) if rm else b""
+                    rpay = bytes(_recv_exact(s, rp)) if rp else b""
+                    return rop, rmeta, rpay
+                except Exception:
+                    try:
+                        if self._sock is not None:
+                            self._sock.close()
+                    except Exception:
+                        pass
+                    self._sock = None
+                    if attempt == 1:
+                        raise
+        return _OP_ERR, b"", b""
+
+    def has_chunk(self, chunk_id: str) -> bool:
+        rop, _, _ = self._rpc(_OP_HAS, self._k(chunk_id))
+        return rop == _OP_OK
+
+    def put_chunk(self, chunk_id: str, payload: bytes, metadata: Dict[str, Any]) -> None:
+        meta = dict(metadata)
+        meta.setdefault("schema_version", WIRE_SCHEMA_VERSION)
+        meta.setdefault("transport", "binary_tcp")
+        mb = json.dumps(meta).encode("utf-8")
+        rop, _, _ = self._rpc(_OP_PUT, self._k(chunk_id), mb, payload)
+        if rop != _OP_OK:
+            raise RuntimeError(f"BinaryStreamKVStore PUT failed for {chunk_id}")
+        self.puts += 1
+        self.bytes_tx += len(payload)
+
+    def get_chunk(self, chunk_id: str) -> Optional[Tuple[bytes, Dict[str, Any]]]:
+        rop, mb, pb = self._rpc(_OP_GET, self._k(chunk_id))
+        if rop != _OP_OK:
+            self.misses += 1
+            return None
+        self.hits += 1
+        self.bytes_rx += len(pb)
+        meta = json.loads(mb.decode("utf-8")) if mb else {}
+        return pb, meta
+
+    def delete_chunk(self, chunk_id: str) -> bool:
+        rop, _, _ = self._rpc(_OP_DEL, self._k(chunk_id))
+        return rop == _OP_OK
+
+    def list_chunks(self) -> List[str]:
+        rop, mb, _ = self._rpc(_OP_LIST, "")
+        if rop != _OP_OK or not mb:
+            return []
+        prefix = f"{self.namespace}:"
+        return [k[len(prefix):] for k in json.loads(mb.decode("utf-8")) if k.startswith(prefix)]
+
+    def close(self) -> None:
+        with self._lock:
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                except Exception:
+                    pass
+                self._sock = None
+
+
+# ---------------------------------------------------------------------------
+# Multi-Node GPU-to-GPU RoCE / InfiniBand Direct RDMA (`NCCLRDMAKVStore`)
+# ---------------------------------------------------------------------------
+
+_DTYPE_TO_STR = {
+    torch.float16: "float16",
+    torch.bfloat16: "bfloat16",
+    torch.float32: "float32",
+    torch.int8: "int8",
+    torch.uint8: "uint8",
+    torch.int32: "int32",
+    torch.int64: "int64",
+}
+if hasattr(torch, "float8_e4m3fn"):
+    _DTYPE_TO_STR[torch.float8_e4m3fn] = "float8_e4m3fn"
+_STR_TO_DTYPE = {v: k for k, v in _DTYPE_TO_STR.items()}
+
+
+def configure_nccl_rdma_env(
+    hca: Optional[str] = None,
+    gid_index: int = 0,
+    socket_ifname: Optional[str] = None,
+) -> Dict[str, str]:
+    """Sets recommended `NCCL_IB_*` environment variables for RoCE / InfiniBand RDMA."""
+    applied: Dict[str, str] = {}
+    if hca is None:
+        hcas = detect_rdma_hcas()
+        if hcas:
+            hca = hcas[0]["device"]
+    if hca:
+        os.environ.setdefault("NCCL_IB_HCA", hca)
+        os.environ.setdefault("NCCL_IB_DISABLE", "0")
+        os.environ.setdefault("NCCL_IB_GID_INDEX", str(gid_index))
+        applied["NCCL_IB_HCA"] = os.environ["NCCL_IB_HCA"]
+        applied["NCCL_IB_GID_INDEX"] = os.environ["NCCL_IB_GID_INDEX"]
+    if socket_ifname:
+        os.environ.setdefault("NCCL_SOCKET_IFNAME", socket_ifname)
+        applied["NCCL_SOCKET_IFNAME"] = os.environ["NCCL_SOCKET_IFNAME"]
+    return applied
+
+
+class NCCLRDMAKVStore:
+    """Multi-Node GPU-to-GPU Direct RDMA KV Tensor Transport over `torch.distributed` NCCL.
+
+    Transfers contiguous KV block tensors directly from Rank A's GPU HBM over physical
+    InfiniBand / 100GbE RoCE (`bnxt_re0`, `mlx5_0`) into Rank B's GPU HBM with zero CPU
+    serialization, supporting heterogeneous GPU architectures (e.g. Hopper H200 `sm_90`
+    -> Blackwell RTX PRO 6000 `sm_120`).
+    """
+
+    def __init__(self, group: Optional[Any] = None, device: Optional[torch.device] = None):
+        import torch.distributed as dist
+        self.dist = dist
+        self.group = group
+        self.device = device or (torch.device(f"cuda:{torch.cuda.current_device()}") if torch.cuda.is_available() else torch.device("cpu"))
+        self.transfers = 0
+        self.total_bytes = 0
+        self.total_ms = 0.0
+
+    def send_tensors(
+        self,
+        tensors: Dict[str, torch.Tensor],
+        dst_rank: int,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Sends a dictionary of GPU tensors directly to `dst_rank` over NCCL RDMA."""
+        t0 = time.perf_counter()
+        keys = sorted(k for k, v in tensors.items() if v is not None)
+        manifest = {
+            "schema_version": WIRE_SCHEMA_VERSION,
+            "metadata": metadata or {},
+            "tensors": [
+                {
+                    "name": k,
+                    "shape": list(tensors[k].shape),
+                    "dtype": _DTYPE_TO_STR.get(tensors[k].dtype, "uint8"),
+                    "nbytes": int(tensors[k].numel() * tensors[k].element_size()),
+                }
+                for k in keys
+            ],
+        }
+        # Control-plane manifest via object broadcast / send_object_list
+        self.dist.send_object_list([manifest], dst=dst_rank, group=self.group)
+
+        # Data-plane zero-copy GPU-to-GPU RDMA send (packed as uint8 byte views so FP8/INT8/FP16 all pass natively)
+        total_bytes = 0
+        ops = []
+        bufs = []
+        for k in keys:
+            t = tensors[k].detach().to(device=self.device).contiguous()
+            raw = t.view(torch.uint8).reshape(-1)
+            bufs.append(raw)
+            total_bytes += raw.numel()
+            ops.append(self.dist.P2POp(self.dist.isend, raw, dst_rank, group=self.group))
+        if ops:
+            reqs = self.dist.batch_isend_irecv(ops)
+            for r in reqs:
+                r.wait()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.transfers += 1
+        self.total_bytes += total_bytes
+        self.total_ms += dt_ms
+        gbps = (total_bytes / (1024 ** 3)) / max(dt_ms / 1000.0, 1e-9)
+        return {"bytes": total_bytes, "transfer_ms": round(dt_ms, 3), "throughput_gb_s": round(gbps, 3)}
+
+    def recv_tensors(self, src_rank: int) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
+        """Receives a dictionary of GPU tensors directly from `src_rank` over NCCL RDMA."""
+        t0 = time.perf_counter()
+        obj_list: List[Any] = [None]
+        self.dist.recv_object_list(obj_list, src=src_rank, group=self.group)
+        manifest = obj_list[0]
+
+        out: Dict[str, torch.Tensor] = {}
+        ops = []
+        specs = []
+        total_bytes = 0
+        for item in manifest["tensors"]:
+            nb = int(item["nbytes"])
+            raw = torch.empty(nb, dtype=torch.uint8, device=self.device)
+            total_bytes += nb
+            specs.append((item["name"], tuple(item["shape"]), _STR_TO_DTYPE[item["dtype"]], raw))
+            ops.append(self.dist.P2POp(self.dist.irecv, raw, src_rank, group=self.group))
+        if ops:
+            reqs = self.dist.batch_isend_irecv(ops)
+            for r in reqs:
+                r.wait()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+
+        for name, shape, dtype, raw in specs:
+            out[name] = raw.view(dtype).reshape(shape)
+
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.transfers += 1
+        self.total_bytes += total_bytes
+        self.total_ms += dt_ms
+        gbps = (total_bytes / (1024 ** 3)) / max(dt_ms / 1000.0, 1e-9)
+        info = dict(manifest.get("metadata") or {})
+        info.update({"bytes": total_bytes, "transfer_ms": round(dt_ms, 3), "throughput_gb_s": round(gbps, 3)})
+        return out, info
