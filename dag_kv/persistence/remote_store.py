@@ -16,7 +16,6 @@ import json
 import os
 from pathlib import Path
 import threading
-import time
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.error
 import urllib.parse

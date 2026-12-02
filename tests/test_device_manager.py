@@ -1,10 +1,9 @@
 """Tests for Hardware Abstraction Layer & DeviceManager."""
 
-import pytest
 import torch
 
 from dag_kv.devices.device_manager import DeviceManager, get_device_manager
-from dag_kv.devices.shard_config import QuantizationMode, ShardConfig, TopologyMode
+from dag_kv.devices.shard_config import ShardConfig, TopologyMode
 
 
 def test_device_manager_singleton_and_probing():

@@ -1,6 +1,6 @@
 """Qwen3 Architecture Adapter for DAG-KV Engine (with QK-Norm before RoPE)."""
 
-from typing import List, Optional, Tuple
+from typing import Tuple
 import torch
 from .qwen2_dag_patch import Qwen2DAGKVEngine
 

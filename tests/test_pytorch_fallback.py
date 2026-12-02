@@ -1,17 +1,13 @@
 """Tests for Pure PyTorch Fallback Kernels and Backend Parity."""
 
-import math
 import pytest
 import torch
 
-from dag_kv.core.rope_adjoint import compute_rope_angles
 from dag_kv.kernels.pytorch_fallbacks import (
     pytorch_adjoint_paged_attention,
     pytorch_sparse_bridge_attention,
 )
 from dag_kv.kernels.dispatch import (
-    adjoint_paged_attention,
-    sparse_bridge_attention,
     is_triton_available,
 )
 

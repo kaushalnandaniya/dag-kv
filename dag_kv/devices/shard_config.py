@@ -31,40 +31,40 @@ class QuantizationMode(str, Enum):
 @dataclass
 class ShardConfig:
     """Pluggable hardware topology and memory allocation configuration."""
-    
+
     # Primary compute device for inference decode (e.g. "cuda:0", "mps", "cpu")
     device: Union[str, torch.device] = "cuda:0"
-    
+
     # Device where the KV cache pool resides (can be "cpu" for Host RAM offloading)
     kv_device: Optional[Union[str, torch.device]] = None
-    
+
     # Execution topology mode
     topology: TopologyMode = TopologyMode.SINGLE_DEVICE
-    
+
     # List of all devices participating in execution
     devices: List[Union[str, torch.device]] = field(default_factory=lambda: ["cuda:0"])
-    
+
     # Dedicated prefill device for disaggregated pipeline mode (e.g. "cuda:1")
     prefill_device: Optional[Union[str, torch.device]] = None
-    
+
     # Explicit mapping of model layer index -> target device (e.g. {0: "cuda:0", 14: "cuda:1"})
     layer_distribution: Optional[Dict[int, str]] = None
-    
+
     # Memory pool data type
     dtype: torch.dtype = torch.float16
-    
+
     # KV cache quantization mode
     quantization: QuantizationMode = QuantizationMode.NONE
-    
+
     # Dynamic block size for PagedAttention (tokens per physical block)
     block_size: int = 16
-    
+
     # Maximum physical blocks to pre-allocate in memory pool
     max_num_blocks: int = 2048
-    
+
     # Whether to use pinned (page-locked) host memory for DMA transfers and CPU offload
     pin_memory: bool = True
-    
+
     # LSE bridge selection top-k percentage (default 8% for theoretical bound)
     bridge_top_k: float = 0.08
 
@@ -74,7 +74,7 @@ class ShardConfig:
             self.kv_device = self.device
         else:
             self.kv_device = torch.device(self.kv_device) if isinstance(self.kv_device, str) else self.kv_device
-            
+
         if self.prefill_device is not None:
             self.prefill_device = torch.device(self.prefill_device) if isinstance(self.prefill_device, str) else self.prefill_device
 

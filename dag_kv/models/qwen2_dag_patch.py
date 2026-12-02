@@ -1,6 +1,6 @@
 """Qwen2 Model Integration with DAG-KV Engine - Subclasses DAGKVEngine."""
 
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 

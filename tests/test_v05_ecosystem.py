@@ -15,10 +15,8 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from dag_kv import (
     ASTCodeChunker,
-    DAGKVDocumentCache,
     DAGKVLangChainRunnable,
     DAGKVMCPServer,
-    DAGKVNodeCache,
     DAGKVResponseSynthesizer,
     Qwen2DAGKVEngine,
     adjoint_mla_paged_attention,
@@ -55,7 +53,7 @@ def test_deepseek_mla_decoupled_adjoint_rope_exactness():
     """Verifies exact Query-Side Adjoint RoPE for both expanded and absorbed-latent DeepSeek MLA."""
     torch.manual_seed(7)
     B, H, BS = 2, 8, 16
-    d_nope, d_rope, d_v = 32, 16, 32
+    d_nope, d_rope, _d_v = 32, 16, 32
     base = 10000.0
     inv_freq = compute_inv_freq(d_rope, base=base)
 

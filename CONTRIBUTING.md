@@ -13,10 +13,16 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-Verify your environment and discovered hardware:
+Verify your environment, linter, and discovered hardware:
 ```bash
 dag-kv info
+ruff check dag_kv tests
 pytest -v tests/
+```
+
+Optionally install pre-commit hooks to auto-check formatting and linting on commit:
+```bash
+pip install pre-commit && pre-commit install
 ```
 
 On CPU-only machines (e.g., macOS / laptops), GPU-specific Triton tests skip automatically:
@@ -43,8 +49,15 @@ When contributing code, please preserve these core design invariants:
 - [ ] Branch created from `main` using a descriptive name (`feat/...`, `fix/...`, `perf/...`, `docs/...`).
 - [ ] Conventional Commit messages (`feat(kernels): ...`, `fix(core): ...`, `docs: ...`).
 - [ ] Unit tests added in `tests/` covering both happy paths and edge cases.
+- [ ] `ruff check dag_kv tests` passes cleanly.
 - [ ] Full relevant test suite passes (`pytest -v tests/`).
 - [ ] Public APIs exported cleanly in `dag_kv/__init__.py` (if applicable) and documented in `README.md` / `docs/`.
+
+---
+
+## Community Standards
+
+Please review our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) and [`SECURITY.md`](SECURITY.md) before opening issues or pull requests.
 
 ---
 

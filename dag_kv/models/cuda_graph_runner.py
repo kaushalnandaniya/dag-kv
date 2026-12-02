@@ -12,7 +12,7 @@ across arbitrary chunk permutations and growing sequence lengths up to
 `max_blocks_cap * block_size` tokens.
 """
 
-from typing import List, Optional, Tuple
+from typing import List, Optional
 import torch
 
 from dag_kv.core.block_manager import OffsetBlockTable
@@ -110,7 +110,6 @@ class CUDAGraphDecodeRunner:
         tables: List[OffsetBlockTable],
     ) -> torch.Tensor:
         """Populates static GPU buffers and replays the captured CUDA Graph."""
-        B = self.batch_size
         M = self.max_blocks_cap
         dev = self.device
 

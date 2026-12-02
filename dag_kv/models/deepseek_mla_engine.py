@@ -20,7 +20,6 @@ models) with **100% read-only compressed latent KV blocks**:
 """
 
 from dataclasses import dataclass
-import math
 from typing import Dict, List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
@@ -771,9 +770,8 @@ class DeepSeekMLADAGKVEngine:
         suffix_ids = self.tokenizer.encode(suffix_text, add_special_tokens=False)
         if not suffix_ids:
             suffix_ids = [self.sink_ids[-1]]
-        repaired_tokens = 0
         if repair_ratio > 0.0:
-            repaired_tokens = self.repair_bridge_tokens(chunk_ids, table, repair_ratio=repair_ratio, suffix_ids=suffix_ids)
+            self.repair_bridge_tokens(chunk_ids, table, repair_ratio=repair_ratio, suffix_ids=suffix_ids)
         logits = self.prefill_suffix(suffix_ids, table)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)

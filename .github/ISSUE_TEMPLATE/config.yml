@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://kaushalnandaniya.github.io/dag-kv/
+    about: Read the Quickstart, Architecture, Integrations, and Benchmarks docs.
+  - name: GitHub Discussions & Questions
+    url: https://github.com/kaushalnandaniya/dag-kv/discussions
+    about: Ask usage questions, share benchmarks, or discuss new model adapters.
+  - name: Security Advisories
+    url: https://github.com/kaushalnandaniya/dag-kv/security/advisories/new
+    about: Privately report security vulnerabilities (please do not open a public issue).

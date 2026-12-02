@@ -7,10 +7,9 @@ Supports:
 """
 
 from concurrent.futures import Future, ThreadPoolExecutor
-import math
 from typing import Dict, List, Optional, Tuple, Union
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from dag_kv.core.sink_canonicalizer import CanonicalChunk, SinkCanonicalizer
 from dag_kv.devices.device_manager import get_device_manager

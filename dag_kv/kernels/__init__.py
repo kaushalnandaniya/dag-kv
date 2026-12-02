@@ -19,7 +19,7 @@ try:
         triton_adjoint_paged_attention,
         triton_adjoint_paged_attention_int8,
         triton_adjoint_paged_attention_int4,
-        get_cos_sin_cache,
+        get_cos_sin_cache,  # noqa: F401
         _GLOBAL_COS_SIN_CACHE,
     )
     from .triton_k8v4_paged_attn import triton_adjoint_paged_attention_k8v4

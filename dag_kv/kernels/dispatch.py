@@ -19,8 +19,8 @@ logger = logging.getLogger("dag_kv.kernels")
 
 _HAS_TRITON = False
 try:
-    import triton
-    import triton.language as tl
+    import triton  # noqa: F401
+    import triton.language as tl  # noqa: F401
     from .triton_adjoint_paged_attn import (
         triton_adjoint_paged_attention,
         triton_adjoint_paged_attention_int8,

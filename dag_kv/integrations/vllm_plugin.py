@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import logging
 import os
 import tempfile
-from typing import Any, Dict, List, Optional, Tuple, Type, Union
+from typing import Any, Dict, List, Optional, Tuple, Type
 
 import torch
 
@@ -654,7 +654,6 @@ class DAGKVvLLMAttentionImpl(_VLLMAttnImplBase):  # type: ignore[misc]
         if args:
             # Distinguish vLLM v1 leading `layer` (non-Tensor) from v0 leading `query` (Tensor)
             if not torch.is_tensor(args[0]):
-                layer = args[0]
                 rest = args[1:]
             else:
                 rest = args

@@ -82,8 +82,8 @@ def test_chunk_cache_zero_duplication_and_lru_eviction_sync():
     eng = Qwen2DAGKVEngine(model, _SimpleTok(), max_num_blocks=4, block_size=16, device="cpu", quantization="k8v4")
 
     c1 = eng.prefill_canonical_chunk("A" * 16)
-    c2 = eng.prefill_canonical_chunk("B" * 16)
-    c3 = eng.prefill_canonical_chunk("C" * 16)
+    eng.prefill_canonical_chunk("B" * 16)
+    eng.prefill_canonical_chunk("C" * 16)
 
     # Full KV tensors must be released from CanonicalChunk once registered in BlockManager
     assert not c1.has_materialized_kv
@@ -179,7 +179,6 @@ def test_batched_adjoint_prefill_and_speculative_verification_parity():
     assert cos > 0.999, f"Batched prefill vs sequential decode diverged: cos={cos}"
 
     # 3. Speculative Draft Verification + Rollback check
-    free_before_spec = len(eng.block_manager.free_blocks)
     first_tok = int(torch.argmax(logits_bat).item())
     # Pass intentionally wrong draft tokens to exercise rollback
     accepted, _, new_pos = eng.verify_draft_tokens(t_bat, first_tok, [1, 2, 3, 4, 5], current_pos=cp)

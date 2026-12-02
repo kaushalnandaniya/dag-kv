@@ -1,7 +1,7 @@
 """Pinned Host Memory Pool for Fast Asynchronous Staging between NVMe, CPU RAM, and GPU VRAM."""
 
 from collections import OrderedDict
-from typing import Dict, Optional
+from typing import Optional
 import torch
 from dag_kv.core.sink_canonicalizer import CanonicalChunk
 

@@ -1,7 +1,6 @@
 """Llama-3 Architecture Adapter for DAG-KV Engine."""
 
 from typing import List, Optional, Tuple
-import torch
 from .base_engine import DAGKVEngine
 
 

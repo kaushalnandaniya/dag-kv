@@ -9,7 +9,7 @@ labels: bug
 A clear and concise description of the bug.
 
 ### Environment
-- **DAG-KV version:** (e.g. `0.4.0`)
+- **DAG-KV version:** (e.g. `0.7.0`)
 - **Output of `dag-kv info`:**
 ```text
 paste here

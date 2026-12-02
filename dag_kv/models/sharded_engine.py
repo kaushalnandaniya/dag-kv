@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer
 
-from dag_kv.core.block_manager import BlockManager, LogicalBlock, OffsetBlockTable
+from dag_kv.core.block_manager import BlockManager, OffsetBlockTable
 from dag_kv.core.lse_probe import LSEProbe
 from dag_kv.core.rope_adjoint import compute_inv_freq, rotate_half
 from dag_kv.core.sink_canonicalizer import CanonicalChunk, SinkCanonicalizer

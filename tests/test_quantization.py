@@ -1,6 +1,5 @@
 """Tests for Adaptive KV Cache Quantization (INT8 & INT4)."""
 
-import pytest
 import torch
 
 from dag_kv.core.block_manager import BlockManager

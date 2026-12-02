@@ -16,10 +16,8 @@ Therefore:
     <R(n)q, R(p + Delta_c)k> = <R(-Delta_c) (R(n)q), R(p)k>
 """
 
-import math
 from typing import Optional, Tuple, Union
 import torch
-import torch.nn.functional as F
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:

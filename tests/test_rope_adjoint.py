@@ -4,7 +4,6 @@ import pytest
 import torch
 from dag_kv.core.rope_adjoint import (
     rotate_half,
-    compute_inv_freq,
     compute_rope_angles,
     apply_rope_half,
     apply_adjoint_rope,

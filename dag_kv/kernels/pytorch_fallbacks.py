@@ -12,7 +12,7 @@ import math
 from typing import Optional
 import torch
 
-from dag_kv.core.rope_adjoint import apply_adjoint_rope, apply_rope_half
+from dag_kv.core.rope_adjoint import apply_adjoint_rope
 
 
 def _apply_adjoint_with_inv_freq(

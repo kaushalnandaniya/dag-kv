@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+title: "DAG-KV: Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE & LSE-Bounded Sparse Bridge Repair"
+message: "If you use DAG-KV in your research or production systems, please cite it using the metadata below."
+type: software
+authors:
+  - given-names: "Kaushal Dineshbhai"
+    family-names: "Nandaniya"
+    affiliation: "Department of Mathematics and Computing, DA-IICT"
+repository-code: "https://github.com/kaushalnandaniya/dag-kv"
+url: "https://kaushalnandaniya.github.io/dag-kv/"
+license: Apache-2.0
+version: "0.7.1"
+date-released: "2026-12-03"
+keywords:
+  - kv-cache
+  - llm-inference
+  - rotary-position-embedding
+  - paged-attention
+  - triton
+  - vllm
+  - multi-head-latent-attention
+  - rag
+  - rdma
+abstract: >-
+  DAG-KV is a position-decoupled graph KV cache architecture that enables
+  100% read-only, zero-copy KV block reuse across arbitrary chunk permutations
+  and concurrent tenants via Query-Side Adjoint RoPE, Exact Layer-1 LSE
+  Submodular Pyramid Bridge Repair, absorbed DeepSeek MLA kernels, AST-delta
+  code chunking, native vLLM v1 plugin support, and 100GbE RoCE RDMA fabrics.

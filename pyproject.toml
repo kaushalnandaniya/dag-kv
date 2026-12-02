@@ -4,12 +4,39 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dag-kv"
-version = "0.7.0"
+version = "0.7.1"
 description = "Universal Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE & LSE-Bounded Sparse Bridge Repair"
-authors = [{ name = "Kaushal Nandaniya" }]
+authors = [{ name = "Kaushal Dineshbhai Nandaniya" }]
 license = "Apache-2.0"
 readme = "README.md"
 requires-python = ">=3.10"
+keywords = [
+    "kv-cache",
+    "llm",
+    "llm-inference",
+    "paged-attention",
+    "rope",
+    "triton",
+    "vllm",
+    "deepseek",
+    "mla",
+    "rag",
+    "rdma",
+    "pytorch",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
+]
 dependencies = [
     "torch>=2.2.0",
     "transformers>=4.44.0",
@@ -17,27 +44,35 @@ dependencies = [
     "numpy>=1.26.0",
     "safetensors>=0.4.0",
     "pyyaml>=5.3.0",
-    "triton>=3.0.0; sys_platform == 'linux'"
+    "triton>=3.0.0; sys_platform == 'linux'",
 ]
+
+[project.urls]
+Homepage = "https://github.com/kaushalnandaniya/dag-kv"
+Documentation = "https://kaushalnandaniya.github.io/dag-kv/"
+Repository = "https://github.com/kaushalnandaniya/dag-kv"
+Issues = "https://github.com/kaushalnandaniya/dag-kv/issues"
+Changelog = "https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
-    "pytest-cov"
+    "pytest-cov",
+    "ruff>=0.8.0",
 ]
 vllm = [
-    "vllm>=0.6.0"
+    "vllm>=0.6.0",
 ]
 cluster = [
     "redis>=5.0.0",
-    "boto3>=1.34.0"
+    "boto3>=1.34.0",
 ]
 ast = [
-    "tree-sitter-language-pack>=0.7.0"
+    "tree-sitter-language-pack>=0.7.0",
 ]
 observability = [
     "opentelemetry-api>=1.20.0",
-    "opentelemetry-sdk>=1.20.0"
+    "opentelemetry-sdk>=1.20.0",
 ]
 
 [project.scripts]
@@ -50,6 +85,17 @@ dag_kv = "dag_kv.integrations.vllm_plugin:register"
 where = ["."]
 include = ["dag_kv*"]
 
+[tool.setuptools.package-data]
+dag_kv = ["py.typed"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501", "E402", "E741"]

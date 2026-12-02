@@ -172,7 +172,6 @@ def test_hopper_blackwell_native_fp8_prefill_and_decode_parity():
     )
     assert (o_tri.float() - o_ref.float()).abs().max().item() < 1e-2
 
-    from dag_kv.kernels.pytorch_fallbacks import pytorch_adjoint_paged_attention
     q_dec = q[:, :, -1:, :].contiguous()
     sl = torch.tensor([512], device=dev, dtype=torch.int32)
     d_tri = triton_adjoint_paged_attention_int8(
@@ -621,6 +620,6 @@ def test_async_prefetcher_rdma_store_and_demo_smoke(tmp_path):
     state = demo_mod._DemoState(model_id=None, quantization="k8v4", cpu_demo=True)
     ans, met = state.run_permuted_rag("Doc B (Beta Passkey), Doc A (Alpha Passkey)", "What are passkeys?", True)
     assert "849201" in ans and "100%" in met
-    ast_md1 = state.run_ast_edit(demo_mod.DEFAULT_CODE)
+    state.run_ast_edit(demo_mod.DEFAULT_CODE)
     ast_md2 = state.run_ast_edit(demo_mod.DEFAULT_CODE.replace("x * factor", "x * factor * 1.0"))
     assert "CACHED" in ast_md2

@@ -13,9 +13,7 @@ Covers:
      + `adjoint_mla_paged_attention`) against an exact reference `DeepseekV2ForCausalLM` mock!
 """
 
-import math
 from types import SimpleNamespace
-import pytest
 import torch
 import torch.nn as nn
 
@@ -30,8 +28,6 @@ from dag_kv.kernels.pytorch_fallbacks import pytorch_adjoint_paged_attention
 from dag_kv.models.auto_engine import AutoDAGKVEngine
 from dag_kv.models.deepseek_mla_engine import (
     DeepSeekMLADAGKVEngine,
-    _interleaved_to_half,
-    adjoint_mla_prefill_attention,
 )
 from dag_kv.persistence.disk_cache import DiskKVCache
 from dag_kv.persistence.rdma_store import (

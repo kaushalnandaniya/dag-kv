@@ -2,7 +2,6 @@ import asyncio
 import json
 import socket
 import urllib.request
-import pytest
 import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 

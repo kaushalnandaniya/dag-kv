@@ -1,10 +1,8 @@
 """Tests for Hugging Face and vLLM Integrations."""
 
-import pytest
-import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
-from dag_kv.integrations.huggingface import DAGKVModelWrapper, patch_hf_model
+from dag_kv.integrations.huggingface import patch_hf_model
 from dag_kv.integrations.vllm import DAGKVvLLMBlockManagerPlugin
 from dag_kv.devices.shard_config import ShardConfig
 

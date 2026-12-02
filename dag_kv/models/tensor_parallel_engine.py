@@ -27,11 +27,8 @@ from dag_kv.core.lse_probe import LSEProbe
 from dag_kv.core.rope_adjoint import compute_inv_freq, rotate_half
 from dag_kv.core.sink_canonicalizer import CanonicalChunk, SinkCanonicalizer
 from dag_kv.kernels import (
-    _GLOBAL_COS_SIN_CACHE,
     adjoint_paged_attention,
-    adjoint_prefill_attention,
     fused_kv_quant_write,
-    sparse_bridge_attention,
 )
 
 

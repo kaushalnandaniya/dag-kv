@@ -26,11 +26,11 @@ Supports three selection strategies:
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from .rope_adjoint import apply_adjoint_rope, apply_rope_half, compute_rope_angles
+from .rope_adjoint import apply_adjoint_rope, apply_rope_half
 
 
 @dataclass

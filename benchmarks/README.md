@@ -1,0 +1,37 @@
+# DAG-KV Benchmark & Reproduction Suite
+
+This directory contains all benchmark drivers, figure generators, and verified JSON result artifacts used in the DAG-KV repository and research paper.
+
+## Flagship `v0.7.0` Suites (Hopper H200 / Blackwell / Multi-Node RDMA)
+
+| Suite | Script | Verified Artifact(s) |
+|---|---|---|
+| **Live 3-Way Head-to-Head (`vLLM 0.34.0` vs. `SGLang 1.0.0` vs. DAG-KV) + `vLLM v1` GPU Verification** | [`bench_h200_vs_vllm.py`](bench_h200_vs_vllm.py), [`bench_h200_sglang_and_vllm_v1.py`](bench_h200_sglang_and_vllm_v1.py) | [`h200_vs_vllm_results.json`](h200_vs_vllm_results.json), [`h200_sglang_results.json`](h200_sglang_results.json), [`h200_vllm_v1_plugin_results.json`](h200_vllm_v1_plugin_results.json) |
+| **Standardized Real LongBench (`N=111`) vs. CacheBlend HKVD `15%`** | [`bench_longbench_cacheblend.py`](bench_longbench_cacheblend.py) | [`h200_longbench_cacheblend_results.json`](h200_longbench_cacheblend_results.json) |
+| **Real `DeepSeek-V2-Lite-Chat` Absorbed MLA & `Qwen2.5-32B` Scaling** | [`bench_deepseek_mla_and_32b.py`](bench_deepseek_mla_and_32b.py) | [`h200_deepseek_mla_results.json`](h200_deepseek_mla_results.json), [`h200_qwen32b_results.json`](h200_qwen32b_results.json) |
+| **Live 2-Node `100GbE RoCE` RDMA (`bnxt_re0`, H200 → Blackwell)** | [`bench_multinode_rdma_100g.py`](bench_multinode_rdma_100g.py) | [`multinode_rdma_100g_results.json`](multinode_rdma_100g_results.json) |
+| **Hopper `sm_90` & Blackwell `sm_120` 64K GQA-SplitKV / FP8 / MLA Microbenchmarks** | [`bench_cluster_flagship.py`](bench_cluster_flagship.py), [`bench_cluster_e2e.py`](bench_cluster_e2e.py) | [`h200_kernel_results.json`](h200_kernel_results.json), [`rtx_pro_6000_kernel_results.json`](rtx_pro_6000_kernel_results.json), [`h200_e2e_results.json`](h200_e2e_results.json), [`rtx_pro_6000_e2e_results.json`](rtx_pro_6000_e2e_results.json) |
+| **RTX 2080 Ti Live `vLLM 0.6.6` Head-to-Head, Speculative, Quantization Pareto & AST Delta** | [`bench_vs_vllm_apc.py`](bench_vs_vllm_apc.py), [`bench_v061_suite.py`](bench_v061_suite.py), [`pareto_quant_benchmark.py`](pareto_quant_benchmark.py), [`eval_public_benchmarks.py`](eval_public_benchmarks.py) | [`v06_vs_vllm_results.json`](v06_vs_vllm_results.json), [`v061_suite_results.json`](v061_suite_results.json), [`pareto_results.json`](pareto_results.json), [`v04_eval_results.json`](v04_eval_results.json) |
+
+## Quick Reproduction Commands
+
+```bash
+# 1. Real DeepSeek-V2-Lite Absorbed MLA + Qwen2.5-32B scaling (single H200 / >=80 GB GPU)
+python3 benchmarks/bench_deepseek_mla_and_32b.py
+
+# 2. Standardized LongBench vs CacheBlend-15% (place LongBench *.jsonl under data/longbench/)
+python3 benchmarks/bench_longbench_cacheblend.py --data-dir data/longbench --samples-per-task 30
+
+# 3. Live vLLM v1 plugin GPU verification + SGLang RadixAttention comparison
+python3 benchmarks/bench_h200_sglang_and_vllm_v1.py --mode vllm_v1
+python3 benchmarks/bench_h200_sglang_and_vllm_v1.py --mode sglang
+
+# 4. 2-Node 100GbE RoCE RDMA KV transfer (run rank 0 on producer node, rank 1 on consumer node)
+ulimit -l unlimited
+NCCL_IB_HCA=bnxt_re0 NCCL_IB_GID_INDEX=0 NCCL_NET_GDR_LEVEL=0 NCCL_DMABUF_ENABLE=0 \
+  python3 benchmarks/bench_multinode_rdma_100g.py --mode nccl --rank 0 --master-addr <NODE_A_IP>
+
+# 5. Regenerate publication figures from verified JSON artifacts
+python3 benchmarks/plot_v1_flagship.py
+python3 benchmarks/plot_cluster_flagship.py
+```

@@ -29,6 +29,7 @@ nav:
   - Home: index.md
   - Quickstart: quickstart.md
   - Architecture: architecture.md
+  - Benchmarks: benchmarks.md
   - Integrations: integrations.md
   - Deployment & Telemetry: deployment.md
   - v0.7.0 Release Post: launch_post.md

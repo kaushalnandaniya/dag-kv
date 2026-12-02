@@ -3,7 +3,6 @@
 import pytest
 import torch
 import torch.nn.functional as F
-from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from dag_kv.models.qwen2_dag_patch import Qwen2DAGKVEngine
 

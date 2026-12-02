@@ -14,8 +14,7 @@ import torch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dag_kv.models import AutoDAGKVEngine
-from dag_kv.serving.async_server import AsyncServer
-from dag_kv.serving.scheduler import ContinuousBatchingScheduler, parse_files_and_query
+from dag_kv.serving.scheduler import parse_files_and_query
 
 
 class DAGKVService:

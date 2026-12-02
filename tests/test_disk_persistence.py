@@ -1,8 +1,5 @@
 import tempfile
-from pathlib import Path
-import pytest
 import torch
-import torch.nn.functional as F
 
 from dag_kv.core.sink_canonicalizer import CanonicalChunk
 from dag_kv.persistence import DiskKVCache, PinnedCPUPool

@@ -38,10 +38,10 @@ def test_lru_eviction_lifecycle():
     c3 = _make_dummy_chunk("chunk_3", length=16)  # takes 1 block
     c4 = _make_dummy_chunk("chunk_4", length=16)  # takes 1 block
 
-    b1 = bm.register_canonical_chunk(c1)
-    b2 = bm.register_canonical_chunk(c2)
-    b3 = bm.register_canonical_chunk(c3)
-    b4 = bm.register_canonical_chunk(c4)
+    bm.register_canonical_chunk(c1)
+    bm.register_canonical_chunk(c2)
+    bm.register_canonical_chunk(c3)
+    bm.register_canonical_chunk(c4)
 
     assert len(bm.free_blocks) == 0
     assert bm.evictions == 0
@@ -51,7 +51,7 @@ def test_lru_eviction_lifecycle():
 
     # Registering c5 should trigger automatic LRU eviction of c2!
     c5 = _make_dummy_chunk("chunk_5", length=16)
-    b5 = bm.register_canonical_chunk(c5)
+    bm.register_canonical_chunk(c5)
 
     assert bm.evictions == 1
     assert "chunk_2" not in bm.canonical_registry

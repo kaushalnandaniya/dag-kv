@@ -1,4 +1,3 @@
-import pytest
 import torch
 from transformers import (
     Gemma2Config, Gemma2ForCausalLM,

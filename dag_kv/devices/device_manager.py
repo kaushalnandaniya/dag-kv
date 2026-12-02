@@ -7,10 +7,10 @@ Apple Silicon (MPS), and CPUs, dynamically selecting execution topologies.
 from dataclasses import dataclass
 import os
 import platform
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import List, Optional, Tuple, Union
 import torch
 
-from .shard_config import QuantizationMode, ShardConfig, TopologyMode
+from .shard_config import ShardConfig
 
 
 @dataclass
@@ -56,8 +56,8 @@ class DeviceManager:
     def _check_triton_available() -> bool:
         """Checks if Triton is importable and functional."""
         try:
-            import triton
-            import triton.language as tl
+            import triton  # noqa: F401
+            import triton.language as tl  # noqa: F401
             return True
         except ImportError:
             return False
@@ -169,7 +169,7 @@ class DeviceManager:
         block_size: int = 16,
     ) -> ShardConfig:
         """Analyzes available hardware and yields the optimal ShardConfig.
-        
+
         Args:
             model_size_bytes: Estimated model weight size in bytes.
             preferred_topology: Explicit override ("single_device", "pipeline", etc.)
@@ -192,7 +192,6 @@ class DeviceManager:
         if len(cuda_devices) >= 2:
             # 2+ CUDA GPUs available
             gpu0_free = cuda_devices[0].free_memory
-            gpu1_free = cuda_devices[1].free_memory
 
             # If model is large or user benefits from disaggregated prefill
             if model_size_bytes > gpu0_free * 0.7:
@@ -244,7 +243,7 @@ class DeviceManager:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Allocates physical K and V pools according to device constraints."""
         shape = (max_num_blocks, num_layers, num_kv_heads, block_size, head_dim)
-        
+
         if device.type == "cpu" and pin_memory and torch.cuda.is_available():
             k_pool = torch.zeros(shape, dtype=dtype, device="cpu").pin_memory()
             v_pool = torch.zeros(shape, dtype=dtype, device="cpu").pin_memory()

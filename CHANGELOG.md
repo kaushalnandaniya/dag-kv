@@ -5,6 +5,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [0.7.1] — Open-Source Packaging, Documentation Overhaul & CI Linting
+
+### Added
+- **Standard Open-Source Repository Files:** Full official Apache License 2.0 text (`LICENSE`), GitHub citation metadata (`CITATION.cff`), PEP 561 typing marker (`dag_kv/py.typed`), `.pre-commit-config.yaml`, `.github/dependabot.yml`, and `.github/ISSUE_TEMPLATE/config.yml`.
+- **Dedicated Benchmark Documentation:** Added `docs/benchmarks.md` (wired into `mkdocs.yml`) and `benchmarks/README.md` with exact reproduction commands.
+- **Ruff Lint & Packaging Gate in CI:** Added a `Lint (Ruff) & Package Check` job (`ruff check dag_kv tests` + `python -m build` + `twine check --strict`) and expanded Ubuntu CI to Python `3.10`, `3.11`, and `3.12`.
+
+### Changed
+- **Streamlined `README.md`:** Rewrote `README.md` to ~210 concise lines with live GitHub Actions/Docs/PyPI badges, Latest News, top-level Quickstart, native Mermaid architecture diagram, and Support Matrix.
+- **Complete PyPI Metadata (`pyproject.toml`):** Added `[project.urls]`, `keywords`, PyPI `classifiers`, `py.typed` package data, and `[tool.ruff]` configuration; synced `requirements.txt`, `SECURITY.md`, `CONTRIBUTING.md`, and issue templates.
+- **Lint Hygiene:** Resolved all 92 Ruff lint warnings across `dag_kv/` and `tests/`.
+
+---
+
 ## [0.7.0] — External Baselines, Real DeepSeek-V2-Lite MLA, 32B Scaling, vLLM v1 & 100GbE RoCE RDMA
 
 ### Added

@@ -16,7 +16,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import torch
 
 from dag_kv.kernels.dispatch import adjoint_paged_attention, adjoint_prefill_attention

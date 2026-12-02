@@ -1,10 +1,9 @@
 """Unit tests for SinkCanonicalizer, LSEProbe, and BlockManager."""
 
-import pytest
 import torch
-from dag_kv.core.sink_canonicalizer import SinkCanonicalizer, CanonicalChunk
-from dag_kv.core.lse_probe import LSEProbe, compute_lse_perturbation, select_bridge_tokens
-from dag_kv.core.block_manager import BlockManager, OffsetBlockTable
+from dag_kv.core.sink_canonicalizer import SinkCanonicalizer
+from dag_kv.core.lse_probe import compute_lse_perturbation, select_bridge_tokens
+from dag_kv.core.block_manager import BlockManager
 
 
 def test_sink_canonicalizer():

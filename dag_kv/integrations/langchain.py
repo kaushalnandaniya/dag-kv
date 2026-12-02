@@ -6,7 +6,7 @@ in dynamically re-ranked orders. Works cleanly with or without `langchain-core`
 installed via duck-typing on `.page_content` / `.metadata`.
 """
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from dag_kv.core.sink_canonicalizer import CanonicalChunk
 
