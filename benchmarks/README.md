@@ -2,6 +2,15 @@
 
 This directory contains all benchmark drivers, figure generators, and verified JSON result artifacts used in the DAG-KV repository and research paper.
 
+## Flagship `v0.8.0` Systems Suites (H200 NVL & 2-Node `100GbE RoCE`)
+
+| Suite | Script | Verified Artifact(s) |
+|---|---|---|
+| **Fused Split-KV Triton MLA Prefill (`DeepSeek-V2-Lite` 4K–64K)** | [`bench_h200_mla_triton_prefill.py`](bench_h200_mla_triton_prefill.py) | [`h200_mla_triton_prefill_results.json`](h200_mla_triton_prefill_results.json) |
+| **Live Zero-Fork `vLLM 0.34.0 + DAGKVConnector` E2E (`4K–16K`)** | [`bench_h200_vllm_v1_live_e2e.py`](bench_h200_vllm_v1_live_e2e.py) | [`h200_vllm_v1_live_e2e_results.json`](h200_vllm_v1_live_e2e_results.json) |
+| **16K 4-Way Multi-Tenant Poisson QPS (`vLLM` vs `SGLang` vs `DAG-KV`)** | [`bench_h200_multitenant_qps.py`](bench_h200_multitenant_qps.py) | [`h200_multitenant_qps_results.json`](h200_multitenant_qps_results.json) |
+| **2-Node `100GbE RoCE` Disaggregated Prefill→Decode (`DisaggregatedRDMAWorker`)** | [`bench_disagg_roce_14b.py`](bench_disagg_roce_14b.py) | [`multinode_disagg_roce_results.json`](multinode_disagg_roce_results.json) |
+
 ## Flagship `v0.7.0` Suites (Hopper H200 / Blackwell / Multi-Node RDMA)
 
 | Suite | Script | Verified Artifact(s) |
@@ -32,6 +41,7 @@ NCCL_IB_HCA=bnxt_re0 NCCL_IB_GID_INDEX=0 NCCL_NET_GDR_LEVEL=0 NCCL_DMABUF_ENABLE
   python3 benchmarks/bench_multinode_rdma_100g.py --mode nccl --rank 0 --master-addr <NODE_A_IP>
 
 # 5. Regenerate publication figures from verified JSON artifacts
+python3 benchmarks/plot_v08_systems.py
 python3 benchmarks/plot_v1_flagship.py
 python3 benchmarks/plot_cluster_flagship.py
 ```

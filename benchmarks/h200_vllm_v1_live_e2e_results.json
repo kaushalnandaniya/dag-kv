@@ -1,0 +1,292 @@
+{
+  "gpu": "NVIDIA H200 NVL",
+  "vllm_version": "0.34.0",
+  "models": {
+    "Qwen/Qwen2.5-3B-Instruct": {
+      "vllm_stock_apc": {
+        "4096": {
+          "actual_tokens": 4197,
+          "per_doc_tokens": 512,
+          "doc_cache_hit_pct": 0.0,
+          "permuted_ttft_ms": 46.57,
+          "permuted_ttfts_ms": [
+            47.51,
+            45.55,
+            46.65
+          ],
+          "em": "3/3",
+          "sample_answer": "PASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654",
+          "sample_answers": [
+            "PASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654",
+            "PASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654",
+            "PASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654"
+          ],
+          "connector_stats": {}
+        },
+        "8192": {
+          "actual_tokens": 8293,
+          "per_doc_tokens": 1024,
+          "doc_cache_hit_pct": 0.0,
+          "permuted_ttft_ms": 95.08,
+          "permuted_ttfts_ms": [
+            97.93,
+            93.62,
+            93.69
+          ],
+          "em": "3/3",
+          "sample_answer": "PASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654",
+          "sample_answers": [
+            "PASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654",
+            "PASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654",
+            "PASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654"
+          ],
+          "connector_stats": {}
+        },
+        "16384": {
+          "actual_tokens": 16485,
+          "per_doc_tokens": 2048,
+          "doc_cache_hit_pct": 0.0,
+          "permuted_ttft_ms": 221.93,
+          "permuted_ttfts_ms": [
+            225.94,
+            220.66,
+            219.19
+          ],
+          "em": "3/3",
+          "sample_answer": "PASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654",
+          "sample_answers": [
+            "PASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654",
+            "PASSKEY_ALPHA: 849201  \nPASSKEY_BETA: 371654",
+            "PASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654"
+          ],
+          "connector_stats": {}
+        }
+      },
+      "vllm_with_dagkv_connector": {
+        "4096": {
+          "actual_tokens": 4197,
+          "per_doc_tokens": 512,
+          "doc_cache_hit_pct": 100.0,
+          "permuted_ttft_ms": 19.21,
+          "permuted_ttfts_ms": [
+            19.29,
+            19.2,
+            19.15
+          ],
+          "em": "0/3",
+          "sample_answer": "The 6-digit authorized security code PASSKEY_ALPHA is 849201. There is no PASSKEY_BETA mentioned in the provided archive",
+          "sample_answers": [
+            "The 6-digit authorized security code PASSKEY_ALPHA is 849201. There is no PASSKEY_BETA mentioned in the provided archive",
+            "The 6-digit security code PASSKEY_ALPHA is 849201. There is no PASSKEY_BETA mentioned in the archive document.",
+            "The 6-digit authorized security code PASSKEY_ALPHA is 849201. There is no PASSKEY_BETA mentioned in the archive document"
+          ],
+          "connector_stats": {
+            "scheduler_external_hit_tokens": 14336,
+            "scheduler_external_hit_requests": 4,
+            "cached_canonical_segments": 8
+          }
+        },
+        "8192": {
+          "actual_tokens": 8293,
+          "per_doc_tokens": 1024,
+          "doc_cache_hit_pct": 100.0,
+          "permuted_ttft_ms": 21.09,
+          "permuted_ttfts_ms": [
+            21.08,
+            21.03,
+            21.15
+          ],
+          "em": "2/3",
+          "sample_answer": "The 6-digit authorized security code PASSKEY_ALPHA is 849201. The 6-digit authorized security code PASSKEY_BETA is 37165",
+          "sample_answers": [
+            "The 6-digit authorized security code PASSKEY_ALPHA is 849201. The 6-digit authorized security code PASSKEY_BETA is 37165",
+            "The 6-digit authorized security code PASSKEY_ALPHA is 849201. There is no PASSKEY_BETA mentioned in the report.",
+            "The 6-digit PASSKEY_ALPHA is 849201. The 6-digit PASSKEY_BETA is 371654."
+          ],
+          "connector_stats": {
+            "scheduler_external_hit_tokens": 43008,
+            "scheduler_external_hit_requests": 8,
+            "cached_canonical_segments": 16
+          }
+        },
+        "16384": {
+          "actual_tokens": 16485,
+          "per_doc_tokens": 2048,
+          "doc_cache_hit_pct": 100.0,
+          "permuted_ttft_ms": 25.72,
+          "permuted_ttfts_ms": [
+            26.38,
+            25.91,
+            24.87
+          ],
+          "em": "1/3",
+          "sample_answer": "The 6-digit PASSKEY values are as follows:\nPASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654",
+          "sample_answers": [
+            "The 6-digit PASSKEY values are as follows:\nPASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654",
+            "The 6-digit authorized security code PASSKEY_ALPHA is 849201. PASSKEY_BETA is not mentioned in the provided report.",
+            "The 6-digit authorized security code PASSKEY_ALPHA is 849201. There is no PASSKEY_BETA mentioned in the report."
+          ],
+          "connector_stats": {
+            "scheduler_external_hit_tokens": 100352,
+            "scheduler_external_hit_requests": 12,
+            "cached_canonical_segments": 24
+          }
+        }
+      },
+      "comparison": {
+        "4096": {
+          "speedup_x": 2.42
+        },
+        "8192": {
+          "speedup_x": 4.51
+        },
+        "16384": {
+          "speedup_x": 8.63
+        }
+      }
+    },
+    "Qwen/Qwen2.5-14B-Instruct": {
+      "vllm_stock_apc": {
+        "4096": {
+          "actual_tokens": 4197,
+          "per_doc_tokens": 512,
+          "doc_cache_hit_pct": 0.0,
+          "permuted_ttft_ms": 187.23,
+          "permuted_ttfts_ms": [
+            190.58,
+            185.65,
+            185.45
+          ],
+          "em": "3/3",
+          "sample_answer": "The exact 6-digit values are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654",
+          "sample_answers": [
+            "The exact 6-digit values are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654",
+            "The exact 6-digit values are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654",
+            "The exact 6-digit values are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654"
+          ],
+          "connector_stats": {}
+        },
+        "8192": {
+          "actual_tokens": 8293,
+          "per_doc_tokens": 1024,
+          "doc_cache_hit_pct": 0.0,
+          "permuted_ttft_ms": 400.36,
+          "permuted_ttfts_ms": [
+            403.31,
+            398.2,
+            399.58
+          ],
+          "em": "3/3",
+          "sample_answer": "The exact 6-digit values are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654",
+          "sample_answers": [
+            "The exact 6-digit values are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654",
+            "The exact 6-digit values are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654",
+            "The exact 6-digit values are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654"
+          ],
+          "connector_stats": {}
+        },
+        "16384": {
+          "actual_tokens": 16485,
+          "per_doc_tokens": 2048,
+          "doc_cache_hit_pct": 0.0,
+          "permuted_ttft_ms": 904.68,
+          "permuted_ttfts_ms": [
+            912.86,
+            898.8,
+            902.39
+          ],
+          "em": "3/3",
+          "sample_answer": "PASSKEY_ALPHA: 849201  \nPASSKEY_BETA: 371654",
+          "sample_answers": [
+            "PASSKEY_ALPHA: 849201  \nPASSKEY_BETA: 371654",
+            "The exact 6-digit values are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654",
+            "PASSKEY_ALPHA is 849201 and PASSKEY_BETA is 371654."
+          ],
+          "connector_stats": {}
+        }
+      },
+      "vllm_with_dagkv_connector": {
+        "4096": {
+          "actual_tokens": 4197,
+          "per_doc_tokens": 512,
+          "doc_cache_hit_pct": 100.0,
+          "permuted_ttft_ms": 30.77,
+          "permuted_ttfts_ms": [
+            30.83,
+            30.72,
+            30.75
+          ],
+          "em": "1/3",
+          "sample_answer": "The exact 6-digit values are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654",
+          "sample_answers": [
+            "The exact 6-digit values are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654",
+            "The exact 6-digit values are:\n- **PASSKEY_ALPHA**: Not explicitly mentioned in the provided document.\n- **PASSKEY_BETA**",
+            "The exact 6-digit values of the security codes are:\n- PASSKEY_ALPHA: Not explicitly mentioned in the provided document.\n"
+          ],
+          "connector_stats": {
+            "scheduler_external_hit_tokens": 14336,
+            "scheduler_external_hit_requests": 4,
+            "cached_canonical_segments": 8
+          }
+        },
+        "8192": {
+          "actual_tokens": 8293,
+          "per_doc_tokens": 1024,
+          "doc_cache_hit_pct": 100.0,
+          "permuted_ttft_ms": 36.72,
+          "permuted_ttfts_ms": [
+            37.0,
+            36.58,
+            36.57
+          ],
+          "em": "1/3",
+          "sample_answer": "The exact 6-digit values of the security codes are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654",
+          "sample_answers": [
+            "The exact 6-digit values of the security codes are:\n- PASSKEY_ALPHA: 849201\n- PASSKEY_BETA: 371654",
+            "The exact 6-digit values of the security codes are:\n- PASSKEY_ALPHA: Not explicitly provided in the document.\n- PASSKEY_",
+            "The exact 6-digit values of the security codes are:\n- PASSKEY_ALPHA: Not explicitly mentioned in the provided document.\n"
+          ],
+          "connector_stats": {
+            "scheduler_external_hit_tokens": 43008,
+            "scheduler_external_hit_requests": 8,
+            "cached_canonical_segments": 16
+          }
+        },
+        "16384": {
+          "actual_tokens": 16485,
+          "per_doc_tokens": 2048,
+          "doc_cache_hit_pct": 100.0,
+          "permuted_ttft_ms": 50.27,
+          "permuted_ttfts_ms": [
+            50.55,
+            50.18,
+            50.08
+          ],
+          "em": "1/3",
+          "sample_answer": "The exact 6-digit values of the security codes are:\n- PASSKEY_BETA: 371654\n- PASSKEY_ALPHA: 849201",
+          "sample_answers": [
+            "The exact 6-digit values of the security codes are:\n- PASSKEY_BETA: 371654\n- PASSKEY_ALPHA: 849201",
+            "The exact 6-digit values of the security codes are:\n- PASSKEY_ALPHA: 371654\n- PASSKEY_BETA: Not explicitly mentioned in ",
+            "The exact 6-digit values of the security codes are:\n- PASSKEY_ALPHA: Not explicitly mentioned in the provided document.\n"
+          ],
+          "connector_stats": {
+            "scheduler_external_hit_tokens": 100352,
+            "scheduler_external_hit_requests": 12,
+            "cached_canonical_segments": 24
+          }
+        }
+      },
+      "comparison": {
+        "4096": {
+          "speedup_x": 6.08
+        },
+        "8192": {
+          "speedup_x": 10.9
+        },
+        "16384": {
+          "speedup_x": 18.0
+        }
+      }
+    }
+  }
+}

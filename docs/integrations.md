@@ -2,7 +2,7 @@
 
 ## Zero-Fork vLLM Plugin (`vllm.general_plugins`)
 
-Installing `dag-kv` automatically registers the `vllm.general_plugins` entry point (`dag_kv.integrations.vllm_plugin:register`). When vLLM boots and runs `vllm.plugins.load_general_plugins()`, `DAGKVvLLMConnector` (subclassing `KVConnectorBase_V1` on vLLM `0.8+`/`0.34.0` with full 7-method lifecycle and `KVConnectorBase` on vLLM `0.6.x`) and `DAGKVvLLMAttentionBackend` (`vllm.v1.attention.backend.AttentionBackend`) are auto-registered and live GPU-verified on NVIDIA H200 (`vllm 0.34.0`: `0.0` KV roundtrip diff, `0.000488` attention diff):
+Installing `dag-kv` automatically registers the `vllm.general_plugins` entry point (`dag_kv.integrations.vllm_plugin:register`). When vLLM boots and runs `vllm.plugins.load_general_plugins()`, `DAGKVvLLMConnector` / `DAGKVConnector` (subclassing `KVConnectorBase_V1` on vLLM `0.8+`/`0.34.0` with full 7-method lifecycle, RFC `#42082` `4D [B, KVH, BS, 2*D]` KV layout support, GPU canonical segment RoPE `R(-src)`/`R(+dst)` alignment, and `KVConnectorBase` on vLLM `0.6.x`) and `DAGKVvLLMAttentionBackend` (`vllm.v1.attention.backend.AttentionBackend`) are auto-registered and live GPU-verified on NVIDIA H200 (`vllm 0.34.0`: `6.08×–18.00×` live E2E TTFT speedup on `Qwen2.5-14B` `4K–16K` permuted multi-doc prompts):
 
 ```bash
 pip install dag-kv

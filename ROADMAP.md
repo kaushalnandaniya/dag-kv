@@ -65,7 +65,15 @@ DAG-KV aims to make **position-decoupled, order-invariant KV caching** a standar
 - [x] **Live 2-Node 100GbE RoCE Direct RDMA (`NCCLRDMAKVStore` + `BinaryStreamKVStore`):** Benchmarked live over physical Broadcom Thor `100 Gb/s` RoCE NICs (`bnxt_re0`, GID 0) from Hopper H200 (`gpunode2`) → Blackwell RTX PRO 6000 (`gpunode1`): **`10.44 GB/s` (`83.50 Gbps`, `91.8%` of `91.0 Gbps` `ib_write_bw` ceiling, `107×` faster than HTTP, bit-exact checksum verified)**
 - [x] **Real `DeepSeek-V2-Lite-Chat` Absorbed MLA Engine (`DeepSeekMLADAGKVEngine`):** Full end-to-end absorbed-weight `W_UK`/`W_UV` MLA engine with isometric interleaved-to-half RoPE permutation, Triton MLA decode, and **Latent-Space Query-Guided CoW MLA Bridge Repair** — **`8.89×` native KV compression**, **`3/3 (100%)` EM** on permuted 6-doc RAG (vs `1/3` isolated `0%`), and **`8.48×` faster prefill at `32.0K`** (`199.8 ms` vs `1,695.1 ms`)
 - [x] **32B-Class Single-H200 Scaling (`Qwen/Qwen2.5-32B-Instruct`, 64 GB FP16):** Native FP8 reaches **`10.03×` (`8.4K`)**, **`8.09×` (`17.0K`)**, and **`7.00×` (`33.8K`: `963.7 ms` vs `6,741.3 ms`)** with `3/3 (100%)` EM on every context length, plus **`242.0 tok/s` (`6.50×`, `40` accepted draft tokens, 100% lossless)** Prompt-Lookup speculative decoding
-- [x] **Camera-Ready arXiv LaTeX Preprint & Launch Kit:** Compiled 10-page arXiv PDF (`paper/dag_kv_arxiv_preprint.pdf`), upload-ready tarball (`paper/dag_kv_arxiv.tar.gz`), refreshed ReportLab PDF (`paper/dag_kv_paper.pdf`), `CHANGELOG.md`, `docs/launch_post.md`, and Hugging Face Spaces `demo/requirements.txt`
+- [x] **Cameral-Ready → Camera-Ready arXiv LaTeX Preprint & Launch Kit:** Compiled 10-page arXiv PDF (`paper/dag_kv_arxiv_preprint.pdf`), upload-ready tarball (`paper/dag_kv_arxiv.tar.gz`), refreshed ReportLab PDF (`paper/dag_kv_paper.pdf`), `CHANGELOG.md`, `docs/launch_post.md`, and Hugging Face Spaces `demo/requirements.txt`
+
+---
+
+## Shipped — `v0.8.0` (Production Serving Systems: Triton MLA Prefill, Live vLLM v1 Segment Connector, Multi-Tenant QPS & Disaggregated `100GbE RoCE`)
+- [x] **Fused Split-KV Triton Absorbed MLA Prefill Kernel (`triton_adjoint_mla_prefill_attention`):** Single `c_kv` SRAM tile reuse (`2×` less HBM traffic) + Split-KV online LSE reduction — **`14.59×` (`4K`) → `5.72×` (`16K`) → `2.35×` (`64K`)** on 27-layer `DeepSeek-V2-Lite` (H200, `max_diff ≤ 1.5e-5`, `8.89×` KV compression)
+- [x] **Live Unpatched `vLLM 0.34.0` v1 Segment Cache (`DAGKVvLLMConnector`):** RFC `#42082` `4D` layouts + GPU RoPE `R(-src)` / `R(+dst)` alignment — **`0%` → `100%`** permuted segment hit and **`6.08×` / `10.90×` / `18.00×`** TTFT speedup on `Qwen2.5-14B` (`4K/8K/16K`)
+- [x] **4-Way 16K Multi-Tenant Poisson QPS Serving (`Qwen2.5-14B`, H200):** `DAG-KV K8V4 + Bridge` achieves **`1.84 req/s` (`100%` EM, `2.08×–4.29×` lower P50/P99)** and `vLLM 0.34 + DAGKVConnector` achieves **`6.62 req/s` (`P99 = 1.06 s`, `20.0×` lower than `21.24 s` APC)**
+- [x] **Live 2-Node `100GbE RoCE` Disaggregated Prefill → Decode (`DisaggregatedRDMAWorker`):** H200 → Blackwell (`bnxt_re0`, `337.68 MB` `K8V4` + probes @ `39.72 Gbps`) serves `18.5K` permuted queries with zero prefill at **`5.99×` warm (`98.9 ms`) / `3.58×` cold (`165.3 ms`)**
 
 ---
 

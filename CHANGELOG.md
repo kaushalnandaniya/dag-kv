@@ -5,6 +5,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [0.8.0] — Split-KV Triton MLA Prefill, Live `vLLM 0.34.0` Segment Connector, 16K Multi-Tenant QPS & Disaggregated `100GbE RoCE`
+
+### Added
+- **Fused Split-KV Triton Absorbed MLA Prefill Kernel (`triton_adjoint_mla_prefill_attention`):**
+  - Reuses the single `c_kv` SRAM tile for both key-score GEMM and value projection (`V_IS_K_NOPE`, `2×` lower HBM traffic), with Split-KV online LSE reduction across `S ∈ {1, 4, 8}` and query-side Adjoint RoPE `R(-Δ_b)` strictly on decoupled `q_rope` registers.
+  - Verified up to **`14.59×`** at `4K` (`3.99 ms` vs. `58.21 ms`), **`9.42×`** at `8K`, **`5.72×`** at `16K`, **`3.61×`** at `32K`, and **`2.35×`** at `64K` (`max_diff ≤ 1.5e-5`) across 27 layers of `DeepSeek-V2-Lite` on NVIDIA H200 NVL (`benchmarks/bench_h200_mla_triton_prefill.py`), alongside vectorized leading boundary-sink + z-normalized Latent-Space CoW Bridge Repair.
+- **Live Zero-Fork `vLLM 0.34.0` v1 Permuted Segment Cache Connector (`DAGKVvLLMConnector` / `DAGKVConnector`):**
+  - Added canonical segment slicing (`DAGKVSegmentOp`), automatic `transformers 5.x` `rope_parameters["rope_theta"]` extraction, GPU-resident canonical key caching (`R(-src_pos)` on save, `R(+dst_pos)` on load), and vLLM `0.34.0` RFC `#42082` `4D [B, KVH, BS, 2*D]` / FlashInfer / B12X layout support (`benchmarks/bench_h200_vllm_v1_live_e2e.py`).
+  - Lifts unpatched `vLLM 0.34.0` from `0%` → `100%` permuted doc segment hits, cutting `Qwen2.5-14B` TTFT by **`6.08×` (`4K`)**, **`10.90×` (`8K`)**, and **`18.00×` (`16K`: `50.27 ms` vs. `904.68 ms`)** (`2.42×–8.63×` on `Qwen2.5-3B`, Layer-0 `K_diff = 0.0156`, `V_diff = 0.0000`).
+- **4-Way 16K Multi-Tenant Poisson Serving QPS Benchmark (`benchmarks/bench_h200_multitenant_qps.py`):**
+  - Evaluated `24 req/QPS` (`QPS = 1, 2, 4, 8`, ~`16.4K` tokens) on `Qwen2.5-14B-Instruct` (H200): `DAG-KV K8V4 + LSE CoW Bridge` hits **`1.84 req/s` (`100%` EM, `2.08×–4.29×` lower P50/P99 TTFT than vLLM APC & SGLang Radix)**, while `vLLM 0.34.0 + DAGKVConnector` reaches **`6.62 req/s` (`P99 = 1.06 s` vs. `21.24 s` APC / `22.04 s` SGLang)**.
+- **End-to-End Disaggregated Prefill → Decode Worker over `100GbE RoCE RDMA` (`DisaggregatedRDMAWorker`):**
+  - Added `DisaggregatedRDMAWorker` (`send_canonical_chunk`, `recv_canonical_chunk`) in `dag_kv/persistence/rdma_store.py` for zero-CPU-copy GPU transfer of quantized `K8V4` KV pools, scales, and Layer-1 `Q_1`/LSE probes.
+  - Verified live across two cluster nodes (**H200 `gpunode2` → Blackwell RTX PRO 6000 `gpunode1`** over `bnxt_re0`, `18.5K` `Qwen2.5-3B` `K8V4`, `337.68 MB` in `66.41 ms` @ `39.72 Gbps`): **`5.99×` warm (`98.86 ms`)** and **`3.58×` cold (`165.28 ms`)** vs. Blackwell dense prefill (`592.34 ms`) with zero local prefill (`benchmarks/bench_disagg_roce_14b.py`).
+- **Regression Suite & Visual Assets (`tests/test_v08_systems.py`, `assets/dag_kv_v08_systems.png`):**
+  - Added `tests/test_v08_systems.py` (wired into GitHub Actions CI) and updated README, MkDocs documentation, and the arXiv LaTeX / ReportLab papers.
+
+---
+
 ## [0.7.1] — Open-Source Packaging, Documentation Overhaul & CI Linting
 
 ### Added

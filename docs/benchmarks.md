@@ -1,8 +1,48 @@
 # Multi-Generation Benchmarks
 
-Complete empirical evaluation of **DAG-KV `v0.7.0`** across **Hopper (NVIDIA H200 NVL 141 GB, `sm_90`)**, **Blackwell (RTX PRO 6000 96 GB, `sm_120`)**, **2-Node 100GbE RoCE RDMA (`bnxt_re0`)**, and **Turing (Dual RTX 2080 Ti 11 GB, `sm_75`)**.
+Complete empirical evaluation of **DAG-KV `v0.8.0`** across **Hopper (NVIDIA H200 NVL 141 GB, `sm_90`)**, **Blackwell (RTX PRO 6000 96 GB, `sm_120`)**, **2-Node 100GbE RoCE RDMA (`bnxt_re0`)**, and **Turing (Dual RTX 2080 Ti 11 GB, `sm_75`)**.
 
 All raw JSON artifacts and reproducible scripts live in [`benchmarks/`](https://github.com/kaushalnandaniya/dag-kv/tree/main/benchmarks) (see [`benchmarks/README.md`](https://github.com/kaushalnandaniya/dag-kv/blob/main/benchmarks/README.md)).
+
+---
+
+## 0. `v0.8.0` Production Systems Benchmarks (H200 NVL & 2-Node `100GbE RoCE`)
+
+### 0.1 Fused Split-KV Triton Absorbed MLA Prefill (`DeepSeek-V2-Lite`, 27L, `H=16, D_c=512, D_r=64, Q=32`)
+
+| Context (`NVIDIA H200 NVL`) | PyTorch BF16 (27L) | **DAG-KV Split-KV Triton (27L)** | Speedup | Max Abs Diff |
+|---|---:|---:|---:|---:|
+| `4,096` | 58.21 ms | **3.99 ms** | **14.59×** | `1.5e-5` |
+| `8,192` | 59.80 ms | **6.35 ms** | **9.42×** | `8.0e-6` |
+| `16,384` | 64.12 ms | **11.21 ms** | **5.72×** | `8.0e-6` |
+| `32,768` | 77.61 ms | **21.48 ms** | **3.61×** | `4.0e-6` |
+| `65,536` | 97.22 ms | **41.40 ms** | **2.35×** | `4.0e-6` |
+
+### 0.2 Live Zero-Fork `vLLM 0.34.0` v1 Segment Connector (`DAGKVvLLMConnector`)
+
+| Model & Context (`NVIDIA H200 NVL`) | Stock `vLLM 0.34.0` APC (`0%` hit) | **Live `vLLM 0.34.0 + DAGKVConnector` (`100%` hit)** | TTFT Speedup |
+|---|---:|---:|---:|
+| `Qwen2.5-3B` — `4K` / `8K` / `16K` | 46.57 / 95.08 / 221.93 ms | **19.21 / 21.09 / 25.72 ms** | **2.42× / 4.51× / 8.63×** |
+| `Qwen2.5-14B` — `4K` / `8K` / `16K` | 187.23 / 400.36 / 904.68 ms | **30.77 / 36.72 / 50.27 ms** | **6.08× / 10.90× / 18.00×** |
+
+### 0.3 16K Multi-Tenant Poisson Serving QPS (`Qwen2.5-14B-Instruct`, 24 Req/QPS on H200)
+
+| Engine | QPS `1.0` P50 / P99 | QPS `2.0` P50 / P99 | QPS `4.0` P50 / P99 | QPS `8.0` P50 / P99 | Max Req/s | EM |
+|---|---:|---:|---:|---:|---:|---:|
+| `SGLang 1.0.0 Radix` (`0%` hit) | 2.89 s / 7.49 s | 6.49 s / 15.26 s | 9.49 s / 19.42 s | 11.14 s / 22.04 s | 0.97 req/s | 100.0% |
+| `vLLM 0.34.0 APC` (`0%` hit) | 2.61 s / 6.92 s | 6.17 s / 14.41 s | 9.09 s / 18.59 s | 10.70 s / 21.24 s | 1.00 req/s | 100.0% |
+| **`DAG-KV K8V4 + Bridge`** (`100%` hit) | **0.89 s / 1.74 s** | **1.44 s / 4.01 s** | **3.35 s / 7.94 s** | **4.77 s / 10.23 s** | **1.84 req/s** | **100.0%** |
+| **`vLLM 0.34 + DAGKVConnector`** (`100%` hit, `0%` bridge) | **0.05 s / 0.15 s** | **0.05 s / 0.23 s** | **0.22 s / 0.43 s** | **0.39 s / 1.06 s** | **6.62 req/s** | 4.2–29.2% |
+
+### 0.4 Live 2-Node `100GbE RoCE RDMA` Disaggregated Prefill → Decode (`H200 → Blackwell`)
+
+| Metric (`Qwen2.5-3B-Instruct`, `18.5K` `K8V4`, `bnxt_re0`) | Measured Result | Notes |
+|---|---:|---|
+| Producer Prefill (`gpunode2` H200 NVL, 8 chunks) | **554.67 ms** | `337.68 MB` quantized `K8V4` + `Q_1`/LSE probes |
+| Wire Transfer over `100GbE RoCE` (`bnxt_re0`) | **66.41 ms** | **4.97 GB/s (`39.72 Gbps`)** end-to-end incl. pool reg |
+| Blackwell Local Dense Prefill (baseline) | 592.34 ms | Full recomputation on `gpunode1` |
+| **Consumer Cold Disagg. (RDMA + Permuted Stitch)** | **165.28 ms** | **3.58× faster**, zero local prefill |
+| **Consumer Warm Permuted Stitch (Zero Prefill)** | **98.86 ms** | **5.99× faster** (`2/3` passkey EM) |
 
 ---
 

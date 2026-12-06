@@ -1,6 +1,6 @@
 """DAG-KV: Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE & LSE-Bounded Sparse Bridge Repair."""
 
-__version__ = "0.7.1"
+__version__ = "0.8.0"
 
 from .chunkers.ast_chunker import ASTCodeChunker, ASTDeltaCache, DeltaSyncStats
 from .chunkers.document_chunker import MarkdownChunker, SlidingDocumentChunker
@@ -31,6 +31,7 @@ from .integrations.vllm_plugin import (
     DAGKVAttentionMetadata,
     DAGKVAttentionMetadataBuilder,
     DAGKVConnectorMetadata,
+    DAGKVSegmentOp,
     DAGKVvLLMAttentionBackend,
     DAGKVvLLMAttentionImpl,
     DAGKVvLLMConnector,
@@ -63,6 +64,7 @@ from .persistence.pinned_cpu_pool import PinnedCPUPool
 from .persistence.rdma_store import (
     BinaryStreamKVServer,
     BinaryStreamKVStore,
+    DisaggregatedRDMAWorker,
     NCCLRDMAKVStore,
     NIXLRDMAKVStore,
     configure_nccl_rdma_env,
@@ -126,6 +128,7 @@ __all__ = [
     "DAGKVvLLMKVConnector",
     "DAGKVvLLMConnector",
     "DAGKVConnectorMetadata",
+    "DAGKVSegmentOp",
     "DAGKVAttentionMetadata",
     "DAGKVAttentionMetadataBuilder",
     "DAGKVvLLMAttentionImpl",
@@ -166,6 +169,7 @@ __all__ = [
     "NIXLRDMAKVStore",
     "BinaryStreamKVServer",
     "BinaryStreamKVStore",
+    "DisaggregatedRDMAWorker",
     "NCCLRDMAKVStore",
     "configure_nccl_rdma_env",
     "detect_best_rdma_transport",

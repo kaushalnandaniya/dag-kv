@@ -26,6 +26,7 @@ import torch.nn as nn
 
 from dag_kv.core.block_manager import OffsetBlockTable
 from dag_kv.core.rope_adjoint import apply_adjoint_rope, compute_inv_freq
+from dag_kv.kernels.dispatch import is_triton_available
 from dag_kv.models.deepseek_engine import adjoint_mla_paged_attention
 
 
@@ -59,12 +60,37 @@ def adjoint_mla_prefill_attention(
     base: float = 10000.0,
     inv_freq: Optional[torch.Tensor] = None,
     precomputed_groups: Optional[List[List[Tuple[int, torch.Tensor, int, int, bool]]]] = None,
+    prefer_triton: bool = True,
 ) -> torch.Tensor:
-    """Fast vectorized Tensor-Core causal prefill over read-only absorbed MLA blocks.
+    """Fused Split-KV Triton (CUDA) / Vectorized PyTorch (CPU/MPS) causal prefill over absorbed MLA blocks.
 
-    Groups contiguous blocks sharing identical `delta_b` into single `index_select`
-    gathers and native BF16/FP16 Tensor Core matmuls with FP32 online softmax.
+    On CUDA with Triton available, dispatches directly to `triton_adjoint_mla_prefill_attention`
+    which reuses the single `c_kv` SRAM tile for both key-score GEMM and value projection
+    (2x lower HBM traffic, zero materialized `[H, Q, K]` attention matrix).
     """
+    if (
+        prefer_triton
+        and q_abs.is_cuda
+        and is_triton_available()
+        and c_kv_pool.shape[2] >= 16
+        and q_rope.shape[-1] in (16, 32, 64, 128)
+    ):
+        from dag_kv.kernels.triton_mla_adjoint_attn import triton_adjoint_mla_prefill_attention
+        return triton_adjoint_mla_prefill_attention(
+            q_nope=q_abs,
+            q_rope=q_rope,
+            q_positions=q_positions,
+            k_nope_pool=c_kv_pool,
+            k_rope_pool=k_rope_pool,
+            v_pool=c_kv_pool,
+            block_tables=block_tables,
+            offset_tables=offset_tables,
+            block_start_tables=block_start_tables,
+            valid_lens_tables=valid_lens_tables,
+            sm_scale=sm_scale,
+            base=base,
+            inv_freq=inv_freq,
+        )
     bsz, num_heads, q_len, d_c = q_abs.shape
     d_r = q_rope.shape[-1]
     bs_pool = c_kv_pool.shape[2]
@@ -592,19 +618,24 @@ class DeepSeekMLADAGKVEngine:
         if repair_ratio <= 0.0 or len(chunk_ids) <= 1:
             return 0
 
-        # Compute Layer-0 absorbed suffix queries once for latent-space query-guided scoring
-        q_abs_l0 = None
+        # Compute exact Layer-0 absorbed suffix queries for position-free latent-space scoring.
+        # Per-(head, query-token) z-normalization across chunk length prevents high-norm
+        # stopwords from drowning out sharp entity/passkey spikes in long (4K-32K) chunks.
+        q_abs_0: Optional[torch.Tensor] = None
         if suffix_ids:
-            layer0 = self.model.model.layers[0]
-            attn0 = layer0.self_attn
-            s_h = layer0.input_layernorm(
-                self.model.model.embed_tokens(torch.tensor([suffix_ids], dtype=torch.long, device=self.device))
+            s_toks = torch.tensor([suffix_ids], dtype=torch.long, device=self.device)
+            s_emb = self.model.model.embed_tokens(s_toks)
+            lay0 = self.model.model.layers[0]
+            attn0 = lay0.self_attn
+            s_h0 = lay0.input_layernorm(s_emb)
+            q0 = (
+                attn0.q_proj(s_h0)
+                if attn0.q_lora_rank is None
+                else attn0.q_b_proj(attn0.q_a_layernorm(attn0.q_a_proj(s_h0)))
             )
-            q0 = attn0.q_proj(s_h) if attn0.q_lora_rank is None else attn0.q_b_proj(attn0.q_a_layernorm(attn0.q_a_proj(s_h)))
             q0 = q0.view(1, len(suffix_ids), self.num_heads, self.qk_nope_head_dim + self.qk_rope_head_dim).transpose(1, 2)
-            q_nope0 = q0[..., : self.qk_nope_head_dim]
-            # (H, Q_s, d_c)
-            q_abs_l0 = torch.einsum("bhqd,hdl->bhql", q_nope0, self.w_uk[0])[0].float()
+            q_nope_0 = q0[..., : self.qk_nope_head_dim]
+            q_abs_0 = torch.einsum("bhqd,hdl->bhql", q_nope_0, self.w_uk[0])[0].float()  # (H, Q_s, d_c)
 
         selected: List[Tuple[int, int, int, int, int]] = []  # (g_pos, tok_id, lb_idx, slot, delta)
 
@@ -616,33 +647,58 @@ class DeepSeekMLADAGKVEngine:
             ch_toks = ch.token_ids.tolist()
             n_blks = len(ch.physical_block_ids)
             if c_idx >= 1 and ch.length > 0:
-                budget = max(6, int(round(ch.length * repair_ratio)))
-                budget = min(budget, ch.length)
-                # Anchor first 2 boundary tokens + select remaining via Latent-Space Query-Guided affinity
-                local_idxs = list(range(min(2, ch.length)))
+                # Anchor leading boundary-sink tokens (eliminates L1..L26 hidden-state spikes)
+                # PLUS reserve remaining budget for query-guided entity/passkey spans!
+                n_boundary = min(32, max(4, ch.length // 8))
+                raw_budget = max(n_boundary + 16, int(round(ch.length * repair_ratio)))
+                max_cap = 160 if ch.length >= 1024 else ch.length
+                budget = min(raw_budget, max_cap, ch.length)
+                local_idxs = list(range(min(n_boundary, budget)))
                 rem_budget = budget - len(local_idxs)
-                if rem_budget > 0 and ch.length > 2:
-                    if q_abs_l0 is not None:
+                if rem_budget > 0 and ch.length > n_boundary:
+                    if q_abs_0 is not None:
                         pids_t = torch.tensor(ch.physical_block_ids, device=self.device, dtype=torch.long)
-                        c_chunk = self.c_kv_pools[0].index_select(0, pids_t)[:, 0, :, :].reshape(-1, self.kv_lora_rank)[: ch.length].float()
-                        # Position-free latent affinity: (H, Q_s, d_c) @ (d_c, L_c) -> max over (H, Q_s) -> (L_c,)
-                        aff = torch.matmul(q_abs_l0, c_chunk.T).amax(dim=(0, 1))
-                        aff[:2] = -1e9
-                        # Pick top anchor hits and expand +/- 2 tokens so multi-token entities/numbers repair cleanly
-                        n_anchors = max(2, rem_budget // 3)
-                        top_idx = torch.topk(aff, k=min(n_anchors, ch.length - 2)).indices.tolist()
-                        for ti in top_idx:
-                            for off in (-2, -1, 0, 1, 2):
-                                nb = ti + off
-                                if 0 <= nb < ch.length:
-                                    local_idxs.append(nb)
+                        c_chunk = (
+                            self.c_kv_pools[0]
+                            .index_select(0, pids_t)[:, 0, :, :]
+                            .reshape(-1, self.kv_lora_rank)[: ch.length]
+                            .float()
+                        )
+                        # Position-free latent affinity: (H, Q_s, d_c) @ (d_c, L_c) -> (H, Q_s, L_c)
+                        raw_scores = torch.matmul(q_abs_0, c_chunk.T)
+                        # Z-score each (head, query_token) curve across chunk length so rare entity
+                        # query terms spike sharply above repeated filler tokens!
+                        mu = raw_scores.mean(dim=-1, keepdim=True)
+                        sd = raw_scores.std(dim=-1, keepdim=True).clamp_min(1e-5)
+                        z_scores = (raw_scores - mu) / sd
+                        aff = z_scores.amax(dim=(0, 1)) + 0.5 * z_scores.mean(dim=0).amax(dim=0)
+                        aff[:n_boundary] = -1e9
+                        # Pick top diverse anchor hits and expand +/- span_r so multi-token passkeys
+                        # (label + value) are repaired as contiguous spans
+                        span_r = 6 if ch.length >= 256 else 2
+                        n_anchors = max(2, rem_budget // (2 * span_r + 1) + 1)
+                        aff_work = aff.clone()
+                        seen = set(local_idxs)
+                        for _ in range(min(n_anchors, ch.length - n_boundary)):
+                            ti = int(torch.argmax(aff_work).item())
+                            if aff_work[ti].item() <= -1e8:
+                                break
+                            lo = max(0, ti - span_r)
+                            hi = min(ch.length, ti + span_r + 1)
+                            for pos_j in range(lo, hi):
+                                if pos_j not in seen and len(seen) < budget:
+                                    seen.add(pos_j)
+                                    local_idxs.append(pos_j)
+                            aff_work[max(0, ti - span_r - 2) : min(ch.length, ti + span_r + 3)] = -1e9
+                            if len(seen) >= budget:
+                                break
                     else:
-                        step = max(1, (ch.length - 2) // rem_budget)
-                        for li in range(2, ch.length, step):
+                        step = max(1, (ch.length - n_boundary) // rem_budget)
+                        for li in range(n_boundary, ch.length, step):
                             local_idxs.append(li)
                             if len(local_idxs) >= budget:
                                 break
-                for li in sorted(set(local_idxs)):
+                for li in sorted(set(local_idxs))[:budget]:
                     g_pos = cursor_pos + li
                     rel_blk = li // self.block_size
                     slot = li % self.block_size
@@ -657,16 +713,32 @@ class DeepSeekMLADAGKVEngine:
 
         # Materialize CoW shadow blocks ONLY for logical blocks touched by selected bridge tokens
         touched_lbs = sorted({item[2] for item in selected})
+        src_pids_cow: List[int] = []
+        dst_pids_cow: List[int] = []
         for lb_idx in touched_lbs:
             blk = table.blocks[lb_idx]
             if not blk.is_cow_shadow:
                 src_pid = blk.physical_idx
                 dst_pid = self._alloc_blocks(1)[0]
-                for l_idx in range(self.num_layers):
-                    self.c_kv_pools[l_idx][dst_pid].copy_(self.c_kv_pools[l_idx][src_pid])
-                    self.k_rope_pools[l_idx][dst_pid].copy_(self.k_rope_pools[l_idx][src_pid])
+                src_pids_cow.append(src_pid)
+                dst_pids_cow.append(dst_pid)
                 blk.physical_idx = dst_pid
                 blk.is_cow_shadow = True
+        if src_pids_cow:
+            src_cow_t = torch.tensor(src_pids_cow, dtype=torch.long, device=self.device)
+            dst_cow_t = torch.tensor(dst_pids_cow, dtype=torch.long, device=self.device)
+            for l_idx in range(self.num_layers):
+                self.c_kv_pools[l_idx][dst_cow_t] = self.c_kv_pools[l_idx][src_cow_t]
+                self.k_rope_pools[l_idx][dst_cow_t] = self.k_rope_pools[l_idx][src_cow_t]
+
+        # Precompute vectorized scatter indices and per-token R(-delta) trig tables ONCE across all L layers!
+        sel_pids_t = torch.tensor([table.blocks[item[2]].physical_idx for item in selected], dtype=torch.long, device=self.device)
+        sel_slots_t = torch.tensor([item[3] for item in selected], dtype=torch.long, device=self.device)
+        sel_deltas_t = torch.tensor([item[4] for item in selected], dtype=torch.float32, device=self.device)  # (Q,)
+        # R(-delta) in half-split layout: (x1*cos + x2*sin, -x1*sin + x2*cos) = x*cos - rotate_half(x)*sin
+        sel_angles = sel_deltas_t.unsqueeze(-1) * self.inv_freq.unsqueeze(0)  # (Q, d_r // 2)
+        sel_cos = torch.cat((torch.cos(sel_angles), torch.cos(sel_angles)), dim=-1)  # (Q, d_r)
+        sel_sin = torch.cat((torch.sin(sel_angles), torch.sin(sel_angles)), dim=-1)  # (Q, d_r)
 
         # Single batched pass for all selected bridge tokens across all L layers!
         g_positions = torch.tensor([[item[0] for item in selected]], dtype=torch.long, device=self.device)
@@ -722,14 +794,13 @@ class DeepSeekMLADAGKVEngine:
                 q_pe_rot = _interleaved_to_half(q_pe_rot)
                 k_pe_rot = _interleaved_to_half(k_pe_rot)
 
-            # Write repaired (c_kv, R(-delta) k_pe) into each token's CoW shadow slot BEFORE attending
-            for idx_i, (_gp, _tid, lb_idx, slot, delta) in enumerate(selected):
-                pid = table.blocks[lb_idx].physical_idx
-                self.c_kv_pools[l_idx][pid, 0, slot, :] = c_norm[0, idx_i]
-                kr_tok = k_pe_rot[0, 0, idx_i : idx_i + 1, :].float()  # (1, d_r)
-                if delta != 0:
-                    kr_tok = apply_adjoint_rope(kr_tok.unsqueeze(0), delta=delta, base=self.rope_base, inv_freq=self.inv_freq).squeeze(0)
-                self.k_rope_pools[l_idx][pid, 0, slot, :] = kr_tok[0].to(self.dtype)
+            # Vectorized scatter write of repaired (c_kv, R(-delta) k_pe) into CoW shadow slots (1 GPU op/layer!)
+            kr_f32 = k_pe_rot[0, 0].float()  # (Q, d_r)
+            half_r = kr_f32.shape[-1] // 2
+            kr_rot_half = torch.cat((-kr_f32[:, half_r:], kr_f32[:, :half_r]), dim=-1)
+            kr_canon = (kr_f32 * sel_cos - kr_rot_half * sel_sin).to(self.dtype)
+            self.c_kv_pools[l_idx][sel_pids_t, 0, sel_slots_t, :] = c_norm[0]
+            self.k_rope_pools[l_idx][sel_pids_t, 0, sel_slots_t, :] = kr_canon
 
             q_abs = torch.einsum("bhqd,hdl->bhql", q_nope, self.w_uk[l_idx]).contiguous()
             latent_out = adjoint_mla_prefill_attention(

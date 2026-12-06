@@ -6,6 +6,7 @@ from .pinned_cpu_pool import PinnedCPUPool
 from .rdma_store import (
     BinaryStreamKVServer,
     BinaryStreamKVStore,
+    DisaggregatedRDMAWorker,
     NCCLRDMAKVStore,
     NIXLRDMAKVStore,
     configure_nccl_rdma_env,
@@ -36,6 +37,7 @@ __all__ = [
     "NIXLRDMAKVStore",
     "BinaryStreamKVServer",
     "BinaryStreamKVStore",
+    "DisaggregatedRDMAWorker",
     "NCCLRDMAKVStore",
     "configure_nccl_rdma_env",
     "detect_best_rdma_transport",

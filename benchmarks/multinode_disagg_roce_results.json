@@ -1,0 +1,53 @@
+{
+  "model": "Qwen/Qwen2.5-3B-Instruct",
+  "quantization": "k8v4",
+  "num_chunks": 8,
+  "total_context_tokens": 18434,
+  "producer": {
+    "host": "gpunode2",
+    "gpu": "NVIDIA H200 NVL",
+    "prefill_ms": 554.67,
+    "hcas": [
+      {
+        "device": "bnxt_re0",
+        "port": "1",
+        "state": "4: ACTIVE",
+        "rate": "100 Gb/sec (4X EDR)",
+        "link_layer": "Ethernet"
+      }
+    ]
+  },
+  "consumer": {
+    "host": "gpunode1",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "hcas": [
+      {
+        "device": "bnxt_re0",
+        "port": "1",
+        "state": "4: ACTIVE",
+        "rate": "100 Gb/sec (4X EDR)",
+        "link_layer": "Ethernet"
+      }
+    ]
+  },
+  "rdma_transfer": {
+    "total_payload_mb": 337.68,
+    "total_transfer_ms": 66.41,
+    "throughput_gb_s": 4.965,
+    "throughput_gbps": 39.72,
+    "chunks_received": 8
+  },
+  "consumer_serving": {
+    "blackwell_dense_prefill_ms": 592.34,
+    "blackwell_disagg_permuted_ttft_ms": 98.86,
+    "cold_rdma_plus_stitch_ms": 165.28,
+    "warm_speedup_vs_blackwell_dense_x": 5.99,
+    "cold_disagg_speedup_vs_blackwell_dense_x": 3.58,
+    "em": "2/3",
+    "sample_answers": [
+      "PASSKEY_ALPHA is 849201 and PASSKEY_BETA is 371654.",
+      "The exact 6-digit values of PASSKEY_ALPHA and PASSKEY_BETA are 849201 and 371654, respectively.",
+      "The exact 6-digit values of PASSKEY_ALPHA and PASSKEY_BETA are not provided in the given telemetry logs."
+    ]
+  }
+}

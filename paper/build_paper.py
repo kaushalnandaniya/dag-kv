@@ -48,6 +48,7 @@ BENCH_PNG = ROOT / "assets" / "dag_kv_benchmarks.png"
 VLLM_PNG = ROOT / "assets" / "dag_kv_vs_vllm.png"
 H200_PNG = ROOT / "assets" / "dag_kv_h200_blackwell.png"
 V1_FLAGSHIP_PNG = ROOT / "assets" / "dag_kv_v1_flagship.png"
+V08_SYSTEMS_PNG = ROOT / "assets" / "dag_kv_v08_systems.png"
 
 
 def _register_paper_fonts():
@@ -216,7 +217,7 @@ def build_paper():
     story.append(Paragraph(
         "<b>Kaushal Dineshbhai Nandaniya</b><br/>"
         "Department of Mathematics and Computing, DA-IICT<br/>"
-        f"<font color='#1D4ED8'>https://github.com/kaushalnandaniya/dag-kv</font>  |  Release v0.7.0  |  arXiv Preprint: {code('paper/dag_kv_arxiv_preprint.pdf')}",
+        f"<font color='#1D4ED8'>https://github.com/kaushalnandaniya/dag-kv</font>  |  Release v0.8.0  |  arXiv Preprint: {code('paper/dag_kv_arxiv_preprint.pdf')}",
         author_style,
     ))
     story.append(HRFlowable(width="100%", thickness=0.7, color=colors.HexColor("#CBD5E1"), spaceAfter=5))
@@ -406,7 +407,20 @@ def build_paper():
             ),
         ]))
 
-    if H200_PNG.exists():
+    if V08_SYSTEMS_PNG.exists():
+        # Preserve native 15.8:10.4 aspect ratio
+        s_w = 5.45 * inch
+        s_h = s_w / (15.8 / 10.4)
+        s_img = Image(str(V08_SYSTEMS_PNG), width=s_w, height=s_h)
+        s_img.hAlign = "CENTER"
+        story.append(KeepTogether([
+            s_img,
+            Paragraph(
+                "Figure 2: DAG-KV v0.8.0 production systems benchmarks on NVIDIA H200 NVL (141 GB) &amp; 2-node 100GbE RoCE: (A) Split-KV Triton MLA prefill (14.59× @ 4K, 2.35× @ 64K); (B) Live zero-fork vLLM 0.34.0 + DAGKVConnector (6.08×–18.00× on 14B); (C) 16K Poisson serving QPS P99 TTFT; (D) Disaggregated H200 → Blackwell RoCE K8V4 serving (5.99× warm / 3.58× cold).",
+                caption_style,
+            ),
+        ]))
+    elif H200_PNG.exists():
         # Preserve native 2800x1840 aspect ratio (1.5217)
         h_w = 5.30 * inch
         h_h = h_w / (2800.0 / 1840.0)
@@ -432,9 +446,33 @@ def build_paper():
             ),
         ]))
 
-    # Table 1: Verified Multi-Generation Benchmarks (v0.7.0 — H200 NVL, Blackwell RTX PRO 6000 & Dual RTX 2080 Ti)
+    # Table 1: Verified Multi-Generation Benchmarks (v0.8.0 — H200 NVL, Blackwell RTX PRO 6000 & Dual RTX 2080 Ti)
     raw_rows = [
-        ["Benchmark / Configuration (H200, Blackwell & 2080 Ti)", "Baseline", "DAG-KV (v0.7.0)", "Gain / Fidelity"],
+        ["Benchmark / Configuration (H200, Blackwell & 2080 Ti)", "Baseline", "DAG-KV (v0.8.0)", "Gain / Fidelity"],
+        [
+            "H200 Split-KV Triton MLA Prefill (DeepSeek-V2-Lite 27L, 4K/16K/64K)",
+            "58.2 / 64.1 / 97.2 ms (PT)",
+            "<b>3.99 / 11.21 / 41.40 ms</b>",
+            "<b>14.59× / 5.72× / 2.35×</b> (≤1.5e-5)",
+        ],
+        [
+            "Live Zero-Fork vLLM 0.34 + DAGKVConnector (14B, 4K/8K/16K)",
+            "187.2 / 400.4 / 904.7 ms",
+            "<b>30.77 / 36.72 / 50.27 ms</b>",
+            "<b>6.08× / 10.90× / 18.00×</b> (100% hit)",
+        ],
+        [
+            "H200 16K Poisson 8 QPS P99 TTFT (14B, K8V4+Bridge / vLLM+DAGKV)",
+            "21.24s vLLM / 22.04s SG",
+            "<b>10.23s (100% EM) / 1.06s</b>",
+            "<b>1.84 req/s (K8V4) / 6.62 req/s</b>",
+        ],
+        [
+            "2-Node 100GbE RoCE Disagg. Serving (18.5K K8V4, H200 → Blackwell)",
+            "592.34 ms (Blackwell Dense)",
+            "<b>98.86 warm / 165.28 cold ms</b>",
+            "<b>5.99× warm / 3.58× cold</b> (39.7 Gbps)",
+        ],
         [
             "H200 3-Way: Qwen2.5-14B Permuted (9.2K / 18.5K)",
             "vLLM 487/1169 | SG 438/1000 ms",
@@ -552,7 +590,7 @@ def build_paper():
     story.append(KeepTogether([
         tbl1,
         Paragraph(
-            "Table 1: Verified v0.7.0 multi-generation empirical evaluation across NVIDIA H200 NVL (141 GB, sm_90), RTX PRO 6000 Blackwell (96 GB, sm_120), 2-node 100GbE RoCE RDMA fabric (bnxt_re0), and dual RTX 2080 Ti (sm_75) — covering live 3-way vLLM 0.34.0 &amp; SGLang 1.0.0 head-to-head, standardized LongBench vs. CacheBlend-15%, Qwen2.5-32B, real DeepSeek-V2-Lite-Chat MLA, and live vLLM v1 plugin verification.",
+            "Table 1: Verified v0.8.0 multi-generation empirical evaluation across NVIDIA H200 NVL (141 GB, sm_90), RTX PRO 6000 Blackwell (96 GB, sm_120), 2-node 100GbE RoCE RDMA fabric (bnxt_re0), and dual RTX 2080 Ti (sm_75) — covering Split-KV Triton MLA prefill, live zero-fork vLLM 0.34.0 + DAGKVConnector, 16K Poisson serving QPS, disaggregated 100GbE RoCE serving, LongBench vs. CacheBlend-15%, Qwen2.5-32B, and DeepSeek-V2-Lite-Chat.",
             caption_style,
         ),
     ]))

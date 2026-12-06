@@ -1,0 +1,116 @@
+{
+  "gpu": "NVIDIA H200 NVL",
+  "sm": "9.0",
+  "kernel_microbench": {
+    "4096": {
+      "max_diff": 1.5e-05,
+      "pytorch_1layer_ms": 2.156,
+      "triton_1layer_ms": 0.148,
+      "pytorch_27layer_ms": 58.21,
+      "triton_27layer_ms": 3.99,
+      "speedup_x": 14.59
+    },
+    "8192": {
+      "max_diff": 8e-06,
+      "pytorch_1layer_ms": 2.215,
+      "triton_1layer_ms": 0.235,
+      "pytorch_27layer_ms": 59.8,
+      "triton_27layer_ms": 6.35,
+      "speedup_x": 9.42
+    },
+    "16384": {
+      "max_diff": 8e-06,
+      "pytorch_1layer_ms": 2.375,
+      "triton_1layer_ms": 0.415,
+      "pytorch_27layer_ms": 64.12,
+      "triton_27layer_ms": 11.21,
+      "speedup_x": 5.72
+    },
+    "32768": {
+      "max_diff": 4e-06,
+      "pytorch_1layer_ms": 2.874,
+      "triton_1layer_ms": 0.796,
+      "pytorch_27layer_ms": 77.61,
+      "triton_27layer_ms": 21.48,
+      "speedup_x": 3.61
+    },
+    "65536": {
+      "max_diff": 4e-06,
+      "pytorch_1layer_ms": 3.601,
+      "triton_1layer_ms": 1.533,
+      "pytorch_27layer_ms": 97.22,
+      "triton_27layer_ms": 41.4,
+      "speedup_x": 2.35
+    }
+  },
+  "deepseek_v2_lite_e2e": {
+    "model": "deepseek-ai/DeepSeek-V2-Lite-Chat",
+    "kv_compression_vs_hf_x": 8.89,
+    "scaling": {
+      "4096": {
+        "actual_tokens": 4351,
+        "dense_hf_ttft_ms": 218.23,
+        "dense_hf_em": true,
+        "dense_sample": "The 6-digit security codes are as follows:\n\nPASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654",
+        "mla_triton_0pct_ttft_ms": 131.69,
+        "mla_triton_0pct_speedup_x": 1.66,
+        "mla_triton_0pct_em": "0/3",
+        "mla_triton_bridge4_ttft_ms": 296.15,
+        "mla_triton_bridge4_speedup_x": 0.74,
+        "mla_triton_bridge4_em": "0/3",
+        "triton_mla_decode_tok_s": 17.6,
+        "kv_compression_vs_hf_x": 8.89,
+        "sample_0pct": "The 6-digit security codes for PASSKEY_ALPHA and PASSKEY_BETA are 849201 and 849201, respectively.",
+        "sample_bridge4": "The 6-digit security codes for PASSKEY_ALPHA and PASSKEY_BETA are 849201 and 849202, respectively."
+      },
+      "8192": {
+        "actual_tokens": 8568,
+        "dense_hf_ttft_ms": 342.77,
+        "dense_hf_em": true,
+        "dense_sample": "The 6-digit security codes are as follows:\n\nPASSKEY_ALPHA: 849201\nPASSKEY_BETA: 371654",
+        "mla_triton_0pct_ttft_ms": 137.12,
+        "mla_triton_0pct_speedup_x": 2.5,
+        "mla_triton_0pct_em": "0/3",
+        "mla_triton_bridge4_ttft_ms": 356.1,
+        "mla_triton_bridge4_speedup_x": 0.96,
+        "mla_triton_bridge4_em": "0/3",
+        "triton_mla_decode_tok_s": 14.28,
+        "kv_compression_vs_hf_x": 8.89,
+        "sample_0pct": "The 6-digit security codes for PASSKEY_ALPHA and PASSKEY_BETA are 849201 and 849201, respectively.",
+        "sample_bridge4": "The 6-digit security codes for PASSKEY_ALPHA and PASSKEY_BETA are 849201 and 849201, respectively."
+      },
+      "16384": {
+        "actual_tokens": 16696,
+        "dense_hf_ttft_ms": 686.24,
+        "dense_hf_em": false,
+        "dense_sample": "The exact 6-digit security codes for PASSKEY_ALPHA and PASSKEY_BETA are 371654 and 84290, respectively.",
+        "mla_triton_0pct_ttft_ms": 145.24,
+        "mla_triton_0pct_speedup_x": 4.72,
+        "mla_triton_0pct_em": "0/3",
+        "mla_triton_bridge4_ttft_ms": 524.83,
+        "mla_triton_bridge4_speedup_x": 1.31,
+        "mla_triton_bridge4_em": "0/3",
+        "triton_mla_decode_tok_s": 10.57,
+        "kv_compression_vs_hf_x": 8.89,
+        "sample_0pct": "The 6-digit security codes for PASSKEY_ALPHA and PASSKEY_BETA are 849201.",
+        "sample_bridge4": "The 6-digit security codes for PASSKEY_ALPHA and PASSKEY_BETA are 849201 and 849201, respectively."
+      },
+      "32768": {
+        "actual_tokens": 33204,
+        "dense_hf_ttft_ms": 1797.27,
+        "dense_hf_em": false,
+        "dense_sample": "Section 3.31: Field station L-42 logged cryogenic turbopump readings at 91.1 units, verifying seismic shear-wave velocit",
+        "mla_triton_0pct_ttft_ms": 165.56,
+        "mla_triton_0pct_speedup_x": 10.86,
+        "mla_triton_0pct_em": "0/3",
+        "mla_triton_bridge4_ttft_ms": 736.39,
+        "mla_triton_bridge4_speedup_x": 2.44,
+        "mla_triton_bridge4_em": "0/3",
+        "triton_mla_decode_tok_s": 6.91,
+        "kv_compression_vs_hf_x": 8.89,
+        "sample_0pct": "The 6-digit security codes for PASSKEY_ALPHA and PASSKEY_BETA are 849201 and 849201, respectively.",
+        "sample_bridge4": "The 6-digit security codes for PASSKEY_ALPHA and PASSKEY_BETA are 849201 and 849201, respectively."
+      }
+    }
+  }
+}

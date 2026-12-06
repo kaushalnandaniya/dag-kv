@@ -34,12 +34,13 @@ DAG-KV stores document and AST-symbol KV blocks in a **100% read-only, zero-copy
 
 ## Latest News
 
-- **`v0.7.1` Released** ([Changelog](https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md)): PEP 561 `py.typed` typing marker, full PyPI package metadata, `CITATION.cff`, dedicated [Benchmarks Docs](https://kaushalnandaniya.github.io/dag-kv/benchmarks/), and automated Ruff lint + packaging CI gates.
-- **`v0.7.0` Released** ([Release Notes](https://github.com/kaushalnandaniya/dag-kv/blob/main/docs/launch_post.md) · [Changelog](https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md)):
-  - **Beats live `vLLM 0.34.0` APC (`4.77×`/`4.00×`) and `SGLang 1.0.0` RadixAttention (`4.29×`/`3.42×`)** on H200 `Qwen2.5-14B` permuted prompts (`3/3 EM`), while matching SGLang within `0.47 ms` on `18.5K` prefix hits.
-  - **Outperforms CacheBlend-15%** on standardized real **LongBench (`N=111`)** (`40.70` vs `40.36` macro avg) at **`2.10×` lower TTFT** (`4.65×` faster than Dense Oracle).
-  - **Real `DeepSeek-V2-Lite-Chat` Absorbed MLA Engine (`DeepSeekMLADAGKVEngine`)**: `8.89×` native KV VRAM compression, `3/3 EM` via Latent-Space CoW Bridge Repair, and `8.48×` faster prefill at `32K`.
-  - **Single-H200 `Qwen2.5-32B` Scaling & Live `100GbE RoCE` RDMA**: `10.03×` (`8.4K`) / `7.00×` (`33.8K`, `3/3 EM`) Native FP8, `242 tok/s` (`6.50×`) lossless speculative decoding, native `vLLM v1` plugin GPU parity (`0.0` roundtrip diff), and **`10.44 GB/s` (`83.5 Gbps`)** H200 → Blackwell RoCE KV transfer.
+- **`v0.8.0` Released** ([Changelog](https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md) · [Benchmarks](https://kaushalnandaniya.github.io/dag-kv/benchmarks/)):
+  - **Fused Split-KV Triton Absorbed MLA Prefill Kernel (`triton_adjoint_mla_prefill_attention`)**: Reuses a single `c_kv` SRAM tile for both `K` and `V` (`2×` lower HBM traffic), delivering **`14.59×` (`4K`) → `5.72×` (`16K`) → `2.35×` (`64K`)** faster 27-layer `DeepSeek-V2-Lite` prefill (`max_diff <= 1.5e-5`) and **`8.89×`** native KV compression.
+  - **Live Zero-Fork `vLLM 0.34.0` Permuted Segment Connector (`DAGKVvLLMConnector`)**: Supports vLLM RFC `#42082` `4D [B, KVH, BS, 2*D]` layouts & `R(-src_pos)` / `R(+dst_pos)` GPU RoPE alignment — lifting unpatched `vLLM 0.34.0` from **`0%` → `100%`** permuted segment hit and cutting `Qwen2.5-14B` TTFT by **`6.08×` (`4K`), `10.90×` (`8K`), and `18.00×` (`16K`: `50.3 ms` vs. `904.7 ms`)**.
+  - **16K Multi-Tenant Poisson Serving QPS (`Qwen2.5-14B`, H200)**: Cuts `8 QPS` P99 TTFT from `21.24 s` (vLLM APC, `1.00 req/s`) and `22.04 s` (SGLang Radix, `0.97 req/s`) to **`10.23 s` (`1.84 req/s`, `100% EM`)** with `DAG-KV K8V4 + Bridge`, and **`1.06 s` (`6.62 req/s`, `20.0×` lower P99)** with `vLLM 0.34.0 + DAGKVConnector`.
+  - **End-to-End 2-Node `100GbE RoCE` Disaggregated Serving (`DisaggregatedRDMAWorker`)**: Ships `337.68 MB` of quantized `K8V4` `18.5K` chunks + Layer-1 `Q_1`/LSE probes from **H200 → Blackwell (`bnxt_re0`)** in `66.4 ms` (`39.72 Gbps`), serving permuted queries on Blackwell with **zero local prefill** in **`98.86 ms` warm (`5.99×`) / `165.28 ms` cold (`3.58×`)**.
+- **`v0.7.1` Released** ([Changelog](https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md)): PEP 561 `py.typed` typing marker, full PyPI metadata, `CITATION.cff`, dedicated [Benchmarks Docs](https://kaushalnandaniya.github.io/dag-kv/benchmarks/), and Ruff + packaging CI gates.
+- **`v0.7.0` Released** ([Release Notes](https://github.com/kaushalnandaniya/dag-kv/blob/main/docs/launch_post.md)): Beats `vLLM 0.34.0` APC (`4.77×`), `SGLang 1.0.0` (`4.29×`), and **CacheBlend-15%** on LongBench `N=111` (`40.70` vs `40.36` @ `2.10×` faster); `Qwen2.5-32B` (`10.03×`); `10.44 GB/s` RoCE RDMA.
 
 ---
 
@@ -110,7 +111,20 @@ dag-kv mcp --model Qwen/Qwen2.5-3B-Instruct --quantization k8v4
 
 ---
 
-## Headline Benchmarks (`v0.7`)
+## Headline Benchmarks (`v0.8.0`)
+
+<div align="center">
+  <img src="https://raw.githubusercontent.com/kaushalnandaniya/dag-kv/main/assets/dag_kv_v08_systems.png" alt="DAG-KV v0.8.0 Production Systems Benchmarks on H200 NVL and 2-Node 100GbE RoCE" width="96%" />
+</div>
+
+### Production Systems & Serving Benchmarks (`v0.8.0` on NVIDIA H200 NVL & 2-Node `100GbE RoCE`)
+
+| Production Systems Upgrade (`v0.8.0`) | Baseline | **DAG-KV (`v0.8.0`)** | Verified Gain / Fidelity |
+|---|---|---|---|
+| **Split-KV Triton MLA Prefill (`DeepSeek-V2-Lite`, 27L)** | `58.2 / 64.1 / 97.2 ms` (PyTorch) | **`3.99 / 11.21 / 41.40 ms`** (`4K/16K/64K`) | **`14.59× / 5.72× / 2.35×`** (`max_diff ≤ 1.5e-5`, `8.89×` KV comp) |
+| **Live Unpatched `vLLM 0.34.0 + DAGKVConnector` (`14B`)** | `187.2 / 400.4 / 904.7 ms` (APC `0%`) | **`30.77 / 36.72 / 50.27 ms`** (`100%` hit) | **`6.08×` (`4K`) / `10.90×` (`8K`) / `18.00×` (`16K`)** |
+| **16K Multi-Tenant QPS (`14B`, `8 QPS` Poisson)** | `21.24 s` vLLM / `22.04 s` SGLang P99 | **`10.23 s` (`K8V4+Bridge`) / `1.06 s` (`vLLM+DAGKV`)** | **`1.84 req/s` (`100%` EM) / `6.62 req/s` (`20.0×` P99)** |
+| **2-Node `100GbE RoCE` Disagg. Serving (`18.5K` `K8V4`)** | `592.34 ms` Blackwell Dense | **`98.86 ms` warm / `165.28 ms` cold** | **`5.99×` warm / `3.58×` cold** (`39.72 Gbps` over `bnxt_re0`) |
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/kaushalnandaniya/dag-kv/main/assets/dag_kv_v1_flagship.png" alt="DAG-KV v0.7 Flagship Evaluation on NVIDIA H200 NVL and RTX PRO 6000 Blackwell" width="96%" />
@@ -201,7 +215,7 @@ If you use DAG-KV in your research or serving stack, please cite our work (also 
   title   = {{DAG-KV: Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE and LSE-Bounded Sparse Bridge Repair}},
   author  = {Nandaniya, Kaushal Dineshbhai},
   year    = {2026},
-  version = {0.7.1},
+  version = {0.8.0},
   url     = {https://github.com/kaushalnandaniya/dag-kv}
 }
 ```

@@ -719,3 +719,134 @@ class NCCLRDMAKVStore:
         info = dict(manifest.get("metadata") or {})
         info.update({"bytes": total_bytes, "transfer_ms": round(dt_ms, 3), "throughput_gb_s": round(gbps, 3)})
         return out, info
+
+
+class DisaggregatedRDMAWorker:
+    """End-to-End Disaggregated Prefill -> Decode KV Transfer Bridge over `NCCLRDMAKVStore`.
+
+    Connects a Prefill `DAGKVEngine` (e.g. Hopper H200 `gpunode2`) directly to a Decode
+    `DAGKVEngine` (e.g. Blackwell RTX PRO 6000 `gpunode1`) over physical 100GbE RoCE /
+    InfiniBand RDMA:
+    - Extracts raw quantized (`k8v4`, `fp8`, `int8`, `int4`, or `none`) KV blocks +
+      Layer-1 `Q_1`/LSE probes directly on GPU HBM (zero CPU serialization).
+    - Ships tensors GPU-to-GPU via `NCCLRDMAKVStore`.
+    - Registers received blocks directly into the consumer's `BlockManager` via the
+      zero-requantization `_prequantized` fast path so the consumer serves permuted
+      prompts immediately with **zero prefill recomputation**.
+    """
+
+    def __init__(self, rdma_store: NCCLRDMAKVStore):
+        self.rdma_store = rdma_store
+
+    def send_canonical_chunk(
+        self,
+        engine: Any,
+        chunk: Any,
+        dst_rank: int,
+    ) -> Dict[str, Any]:
+        """Extracts a cached `CanonicalChunk` on GPU HBM and ships it over RDMA to `dst_rank`."""
+        bm = engine.block_manager
+        cid = chunk.chunk_id
+        if cid not in bm.canonical_registry:
+            raise KeyError(f"Chunk {cid} is not registered in producer BlockManager")
+
+        phys_ids = bm.canonical_registry[cid]
+        length = int(bm.canonical_lengths[cid])
+        bs = int(bm.block_size)
+        dev = self.rdma_store.device
+
+        # Direct GPU gather (zero CPU hop!) -> (num_layers, num_kv_heads, length, dim)
+        pid_t = torch.tensor(phys_ids, dtype=torch.long, device=bm.k_pool.device)
+        k_blks = bm.k_pool.index_select(0, pid_t)  # (NB, L, KVH, BS, k_d)
+        v_blks = bm.v_pool.index_select(0, pid_t)  # (NB, L, KVH, BS, v_d)
+        k_stored = k_blks.permute(1, 2, 0, 3, 4).reshape(
+            bm.num_layers, bm.num_kv_heads, len(phys_ids) * bs, k_blks.shape[-1]
+        )[:, :, :length, :].contiguous()
+        v_stored = v_blks.permute(1, 2, 0, 3, 4).reshape(
+            bm.num_layers, bm.num_kv_heads, len(phys_ids) * bs, v_blks.shape[-1]
+        )[:, :, :length, :].contiguous()
+
+        tensors: Dict[str, torch.Tensor] = {
+            "k_stored": k_stored.to(dev),
+            "v_stored": v_stored.to(dev),
+            "token_ids": chunk.token_ids.to(device=dev, dtype=torch.int64),
+            "canonical_positions": chunk.canonical_positions.to(device=dev, dtype=torch.int64),
+        }
+        if bm.k_scale_pool is not None and bm.v_scale_pool is not None:
+            ks_blks = bm.k_scale_pool.index_select(0, pid_t)
+            vs_blks = bm.v_scale_pool.index_select(0, pid_t)
+            tensors["k_scales"] = ks_blks.permute(1, 2, 0, 3, 4).reshape(
+                bm.num_layers, bm.num_kv_heads, len(phys_ids) * bs, ks_blks.shape[-1]
+            )[:, :, :length, :].contiguous().to(dev)
+            tensors["v_scales"] = vs_blks.permute(1, 2, 0, 3, 4).reshape(
+                bm.num_layers, bm.num_kv_heads, len(phys_ids) * bs, vs_blks.shape[-1]
+            )[:, :, :length, :].contiguous().to(dev)
+
+        if getattr(chunk, "q_probe", None) is not None:
+            tensors["q_probe"] = chunk.q_probe.to(dev)
+        if getattr(chunk, "k_probe", None) is not None:
+            tensors["k_probe"] = chunk.k_probe.to(dev)
+        if getattr(chunk, "lse_layer1", None) is not None:
+            tensors["lse_layer1"] = chunk.lse_layer1.to(dev)
+
+        clean_meta = {
+            k: v for k, v in (getattr(chunk, "metadata", None) or {}).items()
+            if k != "_prequantized"
+        }
+        meta = {
+            "chunk_id": cid,
+            "length": length,
+            "quantization": bm.quantization,
+            "user_metadata": clean_meta,
+        }
+        return self.rdma_store.send_tensors(tensors, dst_rank=dst_rank, metadata=meta)
+
+    def recv_canonical_chunk(
+        self,
+        engine: Any,
+        src_rank: int,
+    ) -> Tuple[Any, Dict[str, Any]]:
+        """Receives a GPU-resident `CanonicalChunk` over RDMA and registers it directly in `engine`."""
+        from dag_kv.core.sink_canonicalizer import CanonicalChunk
+
+        tensors, info = self.rdma_store.recv_tensors(src_rank=src_rank)
+        cid = str(info["chunk_id"])
+        length = int(info["length"])
+        quant = str(info.get("quantization", engine.block_manager.quantization))
+        user_meta = dict(info.get("user_metadata") or {})
+
+        preq: Dict[str, Any] = {
+            "quantization": quant,
+            "k_stored": tensors["k_stored"],
+            "v_stored": tensors["v_stored"],
+        }
+        if "k_scales" in tensors:
+            preq["k_scales"] = tensors["k_scales"]
+        if "v_scales" in tensors:
+            preq["v_scales"] = tensors["v_scales"]
+
+        user_meta["_prequantized"] = preq
+        chunk = CanonicalChunk(
+            chunk_id=cid,
+            token_ids=tensors["token_ids"].to("cpu"),
+            k_cache=None,
+            v_cache=None,
+            lse_local=None,
+            canonical_positions=tensors["canonical_positions"].to("cpu"),
+            length=length,
+            metadata=user_meta,
+            q_probe=tensors.get("q_probe"),
+            k_probe=tensors.get("k_probe"),
+            lse_layer1=tensors.get("lse_layer1"),
+            _device=engine.device,
+            _dtype=engine.dtype,
+        )
+
+        # Ensure sink block exists on consumer, then register received KV blocks zero-requant!
+        if hasattr(engine, "_ensure_sink_block_initialized"):
+            engine._ensure_sink_block_initialized()
+        engine.block_manager.register_canonical_chunk(chunk)
+        chunk.metadata.pop("_prequantized", None)
+        chunk.release_full_kv(engine.block_manager)
+        engine._chunk_cache[cid] = chunk
+        return chunk, info
