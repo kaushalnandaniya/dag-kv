@@ -19,13 +19,17 @@ def main():
 
     print(f"Loading {args.model} on {device} (quantization={args.quantization})...")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype, device_map=device).eval()
+    dev_map = None if device == "cpu" else device
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype, device_map=dev_map)
+    if device == "cpu":
+        model = model.to("cpu")
+    model = model.eval()
 
     dag = patch_hf_model(
-        model, tokenizer,
-        device=device,
-        dtype=dtype,
+        model,
+        tokenizer,
         quantization=args.quantization,
+        block_size=16,
         bridge_strategy="submodular",
         bridge_top_k=0.04,
     )

@@ -10,7 +10,7 @@ vllm serve Qwen/Qwen2.5-3B-Instruct \
   --kv-transfer-config '{"kv_connector":"DAGKVConnector","kv_role":"kv_both"}'
 ```
 
-Programmatic vLLM building blocks are also exposed directly:
+Programmatic vLLM building blocks (including Selective CoW Bridge Repair `enable_bridge_repair=True`) are also exposed directly:
 ```python
 from dag_kv.integrations.vllm import (
     DAGKVvLLMBlockManagerPlugin,
@@ -18,6 +18,34 @@ from dag_kv.integrations.vllm import (
     DAGKVvLLMKVConnector,
 )
 from dag_kv import DAGKVvLLMConnector
+
+connector = DAGKVvLLMConnector(
+    vllm_config=cfg,
+    role=role,
+    enable_bridge_repair=True,  # lifts permuted 0/3 EM -> 3/3 EM via ~3.9% CoW token updates
+)
+```
+
+## Zero-Fork SGLang RadixAttention & HiCache Adapter
+
+Reuse permuted MHA (`MHATokenToKVPool`) or DeepSeek MLA (`MLATokenToKVPool`) segments at `100%` hit rate without forking SGLang:
+
+```python
+from dag_kv import DAGKVSGLangRadixAdapter, DAGKVSGLangHiCacheStorage
+
+adapter = DAGKVSGLangRadixAdapter.from_model_config(model_config, head_dim=128)
+hicache = DAGKVSGLangHiCacheStorage(adapter)
+hicache.put_segment(doc_token_ids, kv_pool=sglang_pool, token_slots=src_slots)
+match = hicache.get_permuted_segment(doc_token_ids, dst_pool=sglang_pool, dst_slots=dst_slots, dst_offset=dst_offset)
+```
+
+## Multi-GPU `128K–256K+` Ring / Context-Parallel Adjoint Attention
+
+```python
+from dag_kv import ContextParallelAdjointEngine
+
+cp = ContextParallelAdjointEngine.from_model_config(model_config, shard_devices=["cuda:0", "cuda:1"], quant_mode="k8v4")
+out = cp.forward_layer_attention(layer_idx=0, q=q, shard_states=shards, block_tables=tables, block_deltas=deltas, seq_lens=seq_lens)
 ```
 
 ## LangChain

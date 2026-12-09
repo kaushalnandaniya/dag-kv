@@ -102,4 +102,5 @@ jobs:
             tests/test_v06_production.py \
             tests/test_v061_optimizations.py \
             tests/test_v07_flagship.py \
-            tests/test_v08_systems.py
+            tests/test_v08_systems.py \
+            tests/test_v09_flagship.py

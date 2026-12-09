@@ -13,6 +13,7 @@ from .triton_adjoint_paged_attn import (
     _supports_native_bf16,
     _triton_splitkv_reduce_kernel,
     get_cos_sin_cache,
+    resolve_effective_delta_bias,
 )
 
 
@@ -139,7 +140,9 @@ def triton_adjoint_paged_attention_k8v4(
     sliding_window: int = 0,
     inv_freq: Optional[torch.Tensor] = None,
     num_splits: Optional[int] = None,
-) -> torch.Tensor:
+    return_lse: bool = False,
+    trust_delta_bias: bool = False,
+):
     assert q.is_cuda and k_pool.dtype == torch.int8 and v_pool.dtype == torch.uint8
     orig = q.dtype
     cdt = q.dtype if (q.dtype == torch.float16 or (q.dtype == torch.bfloat16 and _supports_native_bf16(q.device))) else torch.float16
@@ -153,11 +156,14 @@ def triton_adjoint_paged_attention_k8v4(
     sl = seq_lens.to(torch.int32).contiguous()
     bs = (torch.arange(M, device=q.device, dtype=torch.int32).unsqueeze(0).expand(B, -1) * BS).contiguous() if block_start_tables is None else block_start_tables.to(torch.int32).contiguous()
     vl = torch.clamp(sl.unsqueeze(1) - bs, min=0, max=BS).to(torch.int32).contiguous() if valid_lens_tables is None else valid_lens_tables.to(torch.int32).contiguous()
-    cc, sc, db = get_cos_sin_cache(head_dim=D, base=base, max_delta=delta_bias, device=q.device, dtype=cdt, inv_freq=inv_freq)
+    eff_bias = resolve_effective_delta_bias(delta_bias, ot, trust_delta_bias=trust_delta_bias)
+    cc, sc, db = get_cos_sin_cache(head_dim=D, base=base, max_delta=eff_bias, device=q.device, dtype=cdt, inv_freq=inv_freq)
     ks = (k_scales.squeeze(-1) if k_scales.dim() == 4 else k_scales).to(cdt)
     vs = (v_scales.unsqueeze(-1) if v_scales.dim() == 3 else v_scales).to(cdt)
     out = torch.empty_like(qf)
     splits = num_splits if num_splits is not None else _choose_num_splits(B, H, M, q.device)
+    if return_lse and splits < 2:
+        splits = 2
 
     with torch.cuda.device(q.device):
         if splits == 1:
@@ -213,4 +219,20 @@ def triton_adjoint_paged_attention_k8v4(
                 NUM_SPLITS=splits, HEAD_DIM=D,
                 num_warps=2,
             )
+            if return_lse:
+                m_max = mid_m.max(dim=-1, keepdim=True).values
+                valid_m = m_max > -float("inf")
+                scaled_l = torch.where(
+                    valid_m & (mid_m > -float("inf")),
+                    mid_l * torch.exp(torch.where(valid_m, mid_m - m_max, torch.zeros_like(mid_m))),
+                    torch.zeros_like(mid_l),
+                )
+                l_sum = scaled_l.sum(dim=-1)
+                lse = torch.where(
+                    l_sum > 0.0,
+                    m_max.squeeze(-1) + torch.log(l_sum),
+                    torch.full_like(l_sum, -float("inf")),
+                ).unsqueeze(-1)
+                res_out = out if out.dtype == orig else out.to(orig)
+                return res_out, lse
     return out if out.dtype == orig else out.to(orig)

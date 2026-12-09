@@ -365,6 +365,18 @@ _DEVICE_BF16_CACHE = {}
 _DEVICE_SM_COUNT_CACHE = {}
 
 
+def resolve_effective_delta_bias(
+    delta_bias: int,
+    offset_tables: torch.Tensor,
+    trust_delta_bias: bool = False,
+) -> int:
+    """Resolve safe RoPE delta table half-span without host sync during CUDA graph capture."""
+    if trust_delta_bias or (offset_tables.is_cuda and torch.cuda.is_current_stream_capturing()):
+        return int(delta_bias)
+    max_abs_delta = int(offset_tables.abs().max().item()) if offset_tables.numel() > 0 else 0
+    return max(int(delta_bias), max_abs_delta + 32)
+
+
 def get_cos_sin_cache(
     head_dim: int,
     base: float = 10000.0,
@@ -385,8 +397,11 @@ def get_cos_sin_cache(
         fast_k = (id(inv_freq), int(inv_freq.data_ptr()), int(inv_freq.numel()), dev)
         freq_sig = _INV_FREQ_SIG_CACHE.get(fast_k)
         if freq_sig is None:
-            freq_sig = (float(inv_freq[0].item()), float(inv_freq[-1].item()), int(inv_freq.numel()))
-            _INV_FREQ_SIG_CACHE[fast_k] = freq_sig
+            if inv_freq.is_cuda and torch.cuda.is_current_stream_capturing():
+                freq_sig = ("ptr", int(inv_freq.data_ptr()), int(inv_freq.numel()))
+            else:
+                freq_sig = (float(inv_freq[0].item()), float(inv_freq[-1].item()), int(inv_freq.numel()))
+                _INV_FREQ_SIG_CACHE[fast_k] = freq_sig
 
     key_typed = (head_dim, float(base), max_delta, dev, dtype, freq_sig)
     if key_typed in _GLOBAL_COS_SIN_CACHE:
@@ -477,7 +492,9 @@ def triton_adjoint_paged_attention(
     sliding_window: int = 0,
     inv_freq: Optional[torch.Tensor] = None,
     num_splits: Optional[int] = None,
-) -> torch.Tensor:
+    return_lse: bool = False,
+    trust_delta_bias: bool = False,
+):
     assert q.dtype in (torch.float16, torch.bfloat16), f"Expected FP16 or BF16 q, got {q.dtype}"
     assert k_pool.dtype == q.dtype and v_pool.dtype == q.dtype, (
         f"Mismatched dtypes: q={q.dtype}, k_pool={k_pool.dtype}, v_pool={v_pool.dtype}"
@@ -513,26 +530,29 @@ def triton_adjoint_paged_attention(
     else:
         valid_lens_tables = valid_lens_tables.to(torch.int32).contiguous()
 
+    eff_bias = resolve_effective_delta_bias(delta_bias, offset_tables, trust_delta_bias=trust_delta_bias)
     cos_cache, sin_cache, delta_bias_val = get_cos_sin_cache(
-        head_dim=head_dim, base=base, max_delta=delta_bias,
+        head_dim=head_dim, base=base, max_delta=eff_bias,
         device=q.device, dtype=q.dtype, inv_freq=inv_freq,
     )
 
     out = torch.empty_like(q)
 
-    # Use GQA-Grouped + Split-KV kernel when block_size >= 16 and (long context or explicit split)
+    # Use GQA-Grouped + Split-KV kernel when block_size >= 16 (or >= 8 when return_lse) and (long context or explicit split)
     splits = num_splits if num_splits is not None else _choose_num_splits(batch_size, num_kv_heads, max_blocks, q.device)
+    if return_lse and splits < 2:
+        splits = 2
     use_gqa_splitkv = (
-        block_size >= 16
+        (block_size >= 16 or (return_lse and block_size >= 8))
         and gqa_group <= 32
-        and (splits > 1 or (max_blocks >= 32 and gqa_group >= 4) or num_splits is not None)
+        and (splits > 1 or (max_blocks >= 32 and gqa_group >= 4) or num_splits is not None or return_lse)
     )
 
     if use_gqa_splitkv:
         g_tile = 16 if gqa_group <= 16 else 32
         use_tf32 = _supports_native_bf16(q.device)
         cos_f32, sin_f32, delta_bias_val = get_cos_sin_cache(
-            head_dim=head_dim, base=base, max_delta=delta_bias,
+            head_dim=head_dim, base=base, max_delta=eff_bias,
             device=q.device, dtype=torch.float32, inv_freq=inv_freq,
         )
         with torch.cuda.device(q.device):
@@ -602,6 +622,21 @@ def triton_adjoint_paged_attention(
                     NUM_SPLITS=splits, HEAD_DIM=head_dim,
                     num_warps=2,
                 )
+                if return_lse:
+                    m_max = mid_m.max(dim=-1, keepdim=True).values
+                    valid_m = m_max > -float("inf")
+                    scaled_l = torch.where(
+                        valid_m & (mid_m > -float("inf")),
+                        mid_l * torch.exp(torch.where(valid_m, mid_m - m_max, torch.zeros_like(mid_m))),
+                        torch.zeros_like(mid_l),
+                    )
+                    l_sum = scaled_l.sum(dim=-1)
+                    lse = torch.where(
+                        l_sum > 0.0,
+                        m_max.squeeze(-1) + torch.log(l_sum),
+                        torch.full_like(l_sum, -float("inf")),
+                    ).unsqueeze(-1)
+                    return out, lse
         return out
 
     grid = (batch_size, num_heads)
@@ -909,7 +944,9 @@ def triton_adjoint_paged_attention_int4(
     sliding_window: int = 0,
     inv_freq: Optional[torch.Tensor] = None,
     num_splits: Optional[int] = None,
-) -> torch.Tensor:
+    return_lse: bool = False,
+    trust_delta_bias: bool = False,
+):
     """Fused INT4 Adjoint PagedAttention with SRAM dequantization and Split-KV."""
     assert q.dtype in (torch.float16, torch.bfloat16), f"q must be float16 or bfloat16, got {q.dtype}"
     assert k_pool.dtype == torch.uint8 and v_pool.dtype == torch.uint8
@@ -1218,7 +1255,9 @@ def triton_adjoint_paged_attention_int8(
     sliding_window: int = 0,
     inv_freq: Optional[torch.Tensor] = None,
     num_splits: Optional[int] = None,
-) -> torch.Tensor:
+    return_lse: bool = False,
+    trust_delta_bias: bool = False,
+):
     """Fused INT8/FP8 Adjoint PagedAttention with in-SRAM dequantization and Split-KV."""
     assert q.is_cuda and k_pool.is_cuda and v_pool.is_cuda
     fp8_dt = getattr(torch, "float8_e4m3fn", None)

@@ -1,6 +1,6 @@
 """DAG-KV: Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE & LSE-Bounded Sparse Bridge Repair."""
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 from .chunkers.ast_chunker import ASTCodeChunker, ASTDeltaCache, DeltaSyncStats
 from .chunkers.document_chunker import MarkdownChunker, SlidingDocumentChunker
@@ -22,6 +22,11 @@ from .integrations.huggingface import DAGKVModelWrapper, patch_hf_model
 from .integrations.langchain import DAGKVDocumentCache, DAGKVLangChainRunnable
 from .integrations.llamaindex import DAGKVNodeCache, DAGKVResponseSynthesizer
 from .integrations.mcp_server import DAGKVMCPServer
+from .integrations.sglang_plugin import (
+    DAGKVSGLangHiCacheStorage,
+    DAGKVSGLangRadixAdapter,
+    SGLangSegmentMatch,
+)
 from .integrations.vllm import (
     DAGKVvLLMAttentionAdapter,
     DAGKVvLLMBlockManagerPlugin,
@@ -36,6 +41,12 @@ from .integrations.vllm_plugin import (
     DAGKVvLLMAttentionImpl,
     DAGKVvLLMConnector,
     get_vllm_attention_backend,
+)
+from .kernels.context_parallel import (
+    ContextParallelAdjointEngine,
+    ContextParallelShardState,
+    combine_context_parallel_lse,
+    local_shard_adjoint_attention_with_lse,
 )
 from .kernels.dispatch import (
     adjoint_paged_attention,
@@ -183,4 +194,11 @@ __all__ = [
     "AsyncServer",
     "DualGPUPipeline",
     "UniversalPipeline",
+    "ContextParallelAdjointEngine",
+    "ContextParallelShardState",
+    "combine_context_parallel_lse",
+    "local_shard_adjoint_attention_with_lse",
+    "DAGKVSGLangHiCacheStorage",
+    "DAGKVSGLangRadixAdapter",
+    "SGLangSegmentMatch",
 ]

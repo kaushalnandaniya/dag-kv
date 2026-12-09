@@ -4,6 +4,11 @@ from .huggingface import DAGKVModelWrapper, patch_hf_model
 from .langchain import DAGKVDocumentCache, DAGKVLangChainRunnable
 from .llamaindex import DAGKVNodeCache, DAGKVResponseSynthesizer
 from .mcp_server import DAGKVMCPServer
+from .sglang_plugin import (
+    DAGKVSGLangHiCacheStorage,
+    DAGKVSGLangRadixAdapter,
+    SGLangSegmentMatch,
+)
 from .vllm import (
     DAGKVvLLMAttentionAdapter,
     DAGKVvLLMBlockManagerPlugin,
@@ -41,4 +46,7 @@ __all__ = [
     "DAGKVvLLMAttentionBackend",
     "get_vllm_attention_backend",
     "VLLMBlockMapping",
+    "DAGKVSGLangHiCacheStorage",
+    "DAGKVSGLangRadixAdapter",
+    "SGLangSegmentMatch",
 ]

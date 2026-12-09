@@ -127,3 +127,28 @@ class KVQuantizer:
         group_size = head_dim // num_groups
         scale_exp = scale.unsqueeze(-1).expand(*shape[:-1], num_groups, group_size).reshape(shape)
         return unpacked.to(dtype) * scale_exp.to(dtype)
+
+    @classmethod
+    def quantize_k8v4(
+        cls,
+        k_tensor: torch.Tensor,
+        v_tensor: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Quantizes keys to symmetric INT8 and values to group-32 packed INT4 (`K8V4`)."""
+        kq, ks = cls.quantize_int8(k_tensor, dim=-1)
+        vq, vs = cls.quantize_int4(v_tensor, dim=-1, group_size=cls.INT4_V_GROUP_SIZE)
+        return kq, ks, vq, vs
+
+    @classmethod
+    def dequantize_k8v4(
+        cls,
+        k_quant: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_quant: torch.Tensor,
+        v_scale: torch.Tensor,
+        out_dtype: Optional[torch.dtype] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Dequantizes `K8V4` (`INT8` keys + packed `INT4` values) back to floating point."""
+        k_fp = cls.dequantize_int8(k_quant, k_scale, out_dtype=out_dtype)
+        v_fp = cls.dequantize_int4(v_quant, v_scale, out_dtype=out_dtype)
+        return k_fp, v_fp

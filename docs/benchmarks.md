@@ -1,8 +1,38 @@
 # Multi-Generation Benchmarks
 
-Complete empirical evaluation of **DAG-KV `v0.8.0`** across **Hopper (NVIDIA H200 NVL 141 GB, `sm_90`)**, **Blackwell (RTX PRO 6000 96 GB, `sm_120`)**, **2-Node 100GbE RoCE RDMA (`bnxt_re0`)**, and **Turing (Dual RTX 2080 Ti 11 GB, `sm_75`)**.
+Complete empirical evaluation of **DAG-KV `v0.9.0` & `v0.8.0`** across **Hopper (NVIDIA H200 NVL 141 GB, `sm_90`)**, **Blackwell (RTX PRO 6000 96 GB, `sm_120`)**, **2-Node 100GbE RoCE RDMA (`bnxt_re0`)**, and **Turing (Dual RTX 2080 Ti 11 GB, `sm_75`)**.
 
 All raw JSON artifacts and reproducible scripts live in [`benchmarks/`](https://github.com/kaushalnandaniya/dag-kv/tree/main/benchmarks) (see [`benchmarks/README.md`](https://github.com/kaushalnandaniya/dag-kv/blob/main/benchmarks/README.md)).
+
+---
+
+## `v0.9.0` Upgrades: Zero-Fork CoW Bridge Repair, `256K` Context Parallel & SGLang Adapter (Dual RTX 2080 Ti)
+
+### A. Selective CoW Bridge Repair inside Zero-Fork `DAGKVvLLMConnector` (`enable_bridge_repair=True`)
+
+| Model & Context | Dense Prefill | Zero-Fork Connector (`0%` Bridge) | **Zero-Fork CoW Bridge (`~3.9%`)** | EM Lift & Speedup |
+|---|---:|---:|---:|---|
+| `Qwen2.5-3B-Instruct` — `4,096` (`4,197` tok) | `854.03 ms` (`3/3`) | `103.93 ms` (`8.22×`, `0/3 EM`) | **`166.53 ms`** (`3.85%`) | **`0/3 → 3/3 (100% EM)` \| `5.13×`** |
+| `Qwen2.5-3B-Instruct` — `6,144` (`6,245` tok) | `1,351.84 ms` (`3/3`) | `107.14 ms` (`12.62×`, `1/3 EM`) | **`196.61 ms`** (`3.99%`) | **`1/3 → 3/3 (100% EM)` \| `6.88×`** |
+| `Llama-3.2-3B-Instruct` — `4,096` (`4,197` tok) | `965.31 ms` (`3/3`) | `117.68 ms` (`8.20×`, `3/3 EM`) | **`189.09 ms`** (`3.85%`) | **`3/3 (100% EM)` \| `5.11×`** |
+| `Llama-3.2-3B-Instruct` — `6,144` (`6,245` tok) | `1,579.52 ms` (`3/3`) | `156.42 ms` (`10.10×`, `3/3 EM`) | **`255.09 ms`** (`3.99%`) | **`3/3 (100% EM)` \| `6.19×`** |
+
+### B. `16K → 256K` Dual-GPU `ContextParallelAdjointEngine` (36L `Qwen2.5-3B`, `K8V4`)
+
+| Context Length | FP16 (36L) VRAM / Latency | Single-GPU K8V4 VRAM / Latency | **Dual-GPU CP K8V4 / GPU** | Speedup vs K8V4 / VRAM Savings / Diff |
+|---|---:|---:|---:|---|
+| `16,384` (`16K`) | `576.0 MB` / `19.22 ms` | `227.2 MB` / `19.88 ms` | **`113.6 MB`** / `59.91 ms` | `0.33×` / **`5.07×`** / `3.1e-5` |
+| `32,768` (`32K`) | `1,152.0 MB` / `30.48 ms` | `454.5 MB` / `39.82 ms` | **`227.2 MB`** / `59.79 ms` | `0.67×` / **`5.07×`** / `1.5e-5` |
+| `65,536` (`64K`) | `2,304.0 MB` / `61.61 ms` | `909.0 MB` / `71.56 ms` | **`454.5 MB`** / **`61.19 ms`** | **`1.17×`** / **`5.07×`** / `1.5e-5` |
+| `131,072` (`128K`) | `4,608.0 MB` / **OOM (`>10.75 GB`)** | `1,818.0 MB` / `133.84 ms` | **`909.0 MB`** / **`74.06 ms`** | **`1.81×`** / **`5.07×`** / `1.5e-5` (`4.06 KB/L` LSE) |
+| `262,144` (`256K`) | `9,216.0 MB` / **OOM (`>10.75 GB`)** | `3,636.0 MB` / `206.40 ms` | **`1,818.0 MB`** / **`136.91 ms`** | **`1.51×`** / **`5.07×`** / **`8.0e-6`** |
+
+### C. Zero-Fork `DAGKVSGLangRadixAdapter` (`0% → 100%` Permuted Segment Hit)
+
+| Architecture (`SGLang` Pool) | `4K` | `8K` | `16K` | `32K` | Fidelity |
+|---|---:|---:|---:|---:|---|
+| `Qwen2.5-7B` MHA (`28L`, `MHATokenToKVPool`) | `22.75 ms` (`9.62 GB/s`) | `23.74 ms` (`18.43 GB/s`) | **`26.55 ms` (`32.95 GB/s`)** | — | `100%` permuted hit |
+| `DeepSeek-V2-Lite` MLA (`27L`, `MLATokenToKVPool`) | `25.23 ms` (`4.70 GB/s`) | `25.88 ms` (`9.17 GB/s`) | `27.33 ms` (`17.37 GB/s`) | **`29.90 ms` (`31.74 GB/s`)** | `0.0` latent `c_kv` drift |
 
 ---
 

@@ -1,0 +1,188 @@
+{
+  "version": "0.9.0",
+  "hardware": {
+    "gpu_count": 2,
+    "gpus": [
+      "NVIDIA GeForce RTX 2080 Ti",
+      "NVIDIA GeForce RTX 2080 Ti"
+    ]
+  },
+  "suite_a_vllm_cow_bridge": {
+    "Qwen/Qwen2.5-3B-Instruct": {
+      "4096": {
+        "actual_tokens": 4197,
+        "dense_ttft_ms": 854.03,
+        "dense_em": "3/3",
+        "connector_0pct_ttft_ms": 103.93,
+        "connector_0pct_speedup_x": 8.22,
+        "connector_0pct_em": "0/3",
+        "connector_cow_bridge_ttft_ms": 166.53,
+        "connector_cow_bridge_speedup_x": 5.13,
+        "connector_cow_bridge_em": "3/3",
+        "repaired_token_pct": 3.85
+      },
+      "6144": {
+        "actual_tokens": 6245,
+        "dense_ttft_ms": 1351.84,
+        "dense_em": "3/3",
+        "connector_0pct_ttft_ms": 107.14,
+        "connector_0pct_speedup_x": 12.62,
+        "connector_0pct_em": "1/3",
+        "connector_cow_bridge_ttft_ms": 196.61,
+        "connector_cow_bridge_speedup_x": 6.88,
+        "connector_cow_bridge_em": "3/3",
+        "repaired_token_pct": 3.99
+      }
+    },
+    "meta-llama/Llama-3.2-3B-Instruct": {
+      "4096": {
+        "actual_tokens": 4197,
+        "dense_ttft_ms": 965.31,
+        "dense_em": "3/3",
+        "connector_0pct_ttft_ms": 117.68,
+        "connector_0pct_speedup_x": 8.2,
+        "connector_0pct_em": "3/3",
+        "connector_cow_bridge_ttft_ms": 189.09,
+        "connector_cow_bridge_speedup_x": 5.11,
+        "connector_cow_bridge_em": "3/3",
+        "repaired_token_pct": 3.85
+      },
+      "6144": {
+        "actual_tokens": 6245,
+        "dense_ttft_ms": 1579.52,
+        "dense_em": "3/3",
+        "connector_0pct_ttft_ms": 156.42,
+        "connector_0pct_speedup_x": 10.1,
+        "connector_0pct_em": "3/3",
+        "connector_cow_bridge_ttft_ms": 255.09,
+        "connector_cow_bridge_speedup_x": 6.19,
+        "connector_cow_bridge_em": "3/3",
+        "repaired_token_pct": 3.99
+      }
+    }
+  },
+  "suite_b_context_parallel_256k": {
+    "16384": {
+      "num_gpus": 2,
+      "fp16_36l_kv_mb": 576.0,
+      "fp16_single_gpu_36l_ms": 19.22,
+      "k8v4_single_gpu_36l_kv_mb": 227.2,
+      "k8v4_single_gpu_36l_ms": 19.88,
+      "cp_k8v4_per_gpu_36l_kv_mb": 113.6,
+      "cp_k8v4_36l_ms": 59.91,
+      "speedup_cp_vs_single_k8v4_x": 0.33,
+      "speedup_cp_vs_single_fp16_x": 0.32,
+      "vram_reduction_vs_fp16_x": 5.07,
+      "cross_gpu_payload_kb_per_layer": 4.06,
+      "max_abs_diff_vs_single_gpu": 3.1e-05
+    },
+    "32768": {
+      "num_gpus": 2,
+      "fp16_36l_kv_mb": 1152.0,
+      "fp16_single_gpu_36l_ms": 30.48,
+      "k8v4_single_gpu_36l_kv_mb": 454.5,
+      "k8v4_single_gpu_36l_ms": 39.82,
+      "cp_k8v4_per_gpu_36l_kv_mb": 227.2,
+      "cp_k8v4_36l_ms": 59.79,
+      "speedup_cp_vs_single_k8v4_x": 0.67,
+      "speedup_cp_vs_single_fp16_x": 0.51,
+      "vram_reduction_vs_fp16_x": 5.07,
+      "cross_gpu_payload_kb_per_layer": 4.06,
+      "max_abs_diff_vs_single_gpu": 1.5e-05
+    },
+    "65536": {
+      "num_gpus": 2,
+      "fp16_36l_kv_mb": 2304.0,
+      "fp16_single_gpu_36l_ms": 61.61,
+      "k8v4_single_gpu_36l_kv_mb": 909.0,
+      "k8v4_single_gpu_36l_ms": 71.56,
+      "cp_k8v4_per_gpu_36l_kv_mb": 454.5,
+      "cp_k8v4_36l_ms": 61.19,
+      "speedup_cp_vs_single_k8v4_x": 1.17,
+      "speedup_cp_vs_single_fp16_x": 1.01,
+      "vram_reduction_vs_fp16_x": 5.07,
+      "cross_gpu_payload_kb_per_layer": 4.06,
+      "max_abs_diff_vs_single_gpu": 1.5e-05
+    },
+    "131072": {
+      "num_gpus": 2,
+      "fp16_36l_kv_mb": 4608.0,
+      "fp16_single_gpu_36l_ms": "OOM (>10.75 GB)",
+      "k8v4_single_gpu_36l_kv_mb": 1818.0,
+      "k8v4_single_gpu_36l_ms": 133.84,
+      "cp_k8v4_per_gpu_36l_kv_mb": 909.0,
+      "cp_k8v4_36l_ms": 74.06,
+      "speedup_cp_vs_single_k8v4_x": 1.81,
+      "speedup_cp_vs_single_fp16_x": "INF (FP16 OOM)",
+      "vram_reduction_vs_fp16_x": 5.07,
+      "cross_gpu_payload_kb_per_layer": 4.06,
+      "max_abs_diff_vs_single_gpu": 1.5e-05
+    },
+    "262144": {
+      "num_gpus": 2,
+      "fp16_36l_kv_mb": 9216.0,
+      "fp16_single_gpu_36l_ms": "OOM (>10.75 GB)",
+      "k8v4_single_gpu_36l_kv_mb": 3636.0,
+      "k8v4_single_gpu_36l_ms": 206.4,
+      "cp_k8v4_per_gpu_36l_kv_mb": 1818.0,
+      "cp_k8v4_36l_ms": 136.91,
+      "speedup_cp_vs_single_k8v4_x": 1.51,
+      "speedup_cp_vs_single_fp16_x": "INF (FP16 OOM)",
+      "vram_reduction_vs_fp16_x": 5.07,
+      "cross_gpu_payload_kb_per_layer": 4.06,
+      "max_abs_diff_vs_single_gpu": 8e-06
+    }
+  },
+  "suite_c_sglang_radix_adapter": {
+    "qwen25_7b_mha_28l": {
+      "4096": {
+        "matched_tokens": 4096,
+        "permuted_hit_pct": 100.0,
+        "inject_and_rerotate_ms": 22.75,
+        "effective_kv_bandwidth_gbps": 9.62
+      },
+      "8192": {
+        "matched_tokens": 8192,
+        "permuted_hit_pct": 100.0,
+        "inject_and_rerotate_ms": 23.74,
+        "effective_kv_bandwidth_gbps": 18.43
+      },
+      "16384": {
+        "matched_tokens": 16384,
+        "permuted_hit_pct": 100.0,
+        "inject_and_rerotate_ms": 26.55,
+        "effective_kv_bandwidth_gbps": 32.95
+      }
+    },
+    "deepseek_v2_lite_mla_27l": {
+      "4096": {
+        "matched_tokens": 4096,
+        "permuted_hit_pct": 100.0,
+        "inject_and_rerotate_ms": 25.23,
+        "effective_kv_bandwidth_gbps": 4.7,
+        "c_kv_latent_max_diff": 0.0
+      },
+      "8192": {
+        "matched_tokens": 8192,
+        "permuted_hit_pct": 100.0,
+        "inject_and_rerotate_ms": 25.88,
+        "effective_kv_bandwidth_gbps": 9.17,
+        "c_kv_latent_max_diff": 0.0
+      },
+      "16384": {
+        "matched_tokens": 16384,
+        "permuted_hit_pct": 100.0,
+        "inject_and_rerotate_ms": 27.33,
+        "effective_kv_bandwidth_gbps": 17.37,
+        "c_kv_latent_max_diff": 0.0
+      },
+      "32768": {
+        "matched_tokens": 32768,
+        "permuted_hit_pct": 100.0,
+        "inject_and_rerotate_ms": 29.9,
+        "effective_kv_bandwidth_gbps": 31.74,
+        "c_kv_latent_max_diff": 0.0
+      }
+    }
+  }
+}

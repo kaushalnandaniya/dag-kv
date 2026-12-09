@@ -1,5 +1,12 @@
 """Kernel implementations and unified dispatch for DAG-KV."""
 
+from .context_parallel import (
+    ContextParallelAdjointEngine,
+    ContextParallelShardState,
+    combine_context_parallel_lse,
+    local_shard_adjoint_attention_with_lse,
+    pytorch_local_shard_adjoint_lse,
+)
 from .dispatch import (
     adjoint_paged_attention,
     adjoint_prefill_attention,
@@ -49,5 +56,10 @@ __all__ = [
     "triton_adjoint_paged_attention_k8v4",
     "triton_sparse_bridge_attention",
     "triton_adjoint_prefill_attention",
+    "ContextParallelAdjointEngine",
+    "ContextParallelShardState",
+    "combine_context_parallel_lse",
+    "local_shard_adjoint_attention_with_lse",
+    "pytorch_local_shard_adjoint_lse",
     "_GLOBAL_COS_SIN_CACHE",
 ]

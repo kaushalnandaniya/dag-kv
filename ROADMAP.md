@@ -77,9 +77,18 @@ DAG-KV aims to make **position-decoupled, order-invariant KV caching** a standar
 
 ---
 
+## Shipped — `v0.9.0` (Zero-Fork CoW Bridge Repair, `256K` Context Parallelism & Zero-Fork SGLang Adapter)
+- [x] **Selective Sparse CoW Bridge Repair inside Zero-Fork `DAGKVvLLMConnector`:** Recomputes only `~3.85%–3.99%` boundary/KV-norm/Query-IDF tokens across RFC `#42082` `4D` vLLM KV caches with Llama-3 piecewise scaled RoPE support — lifting zero-fork `vLLM` permuted RULER from `0/3 → 3/3 (100% EM)` (`5.13×–6.88×` TTFT on Qwen2.5-3B, `5.11×–10.10×` & `3/3 EM` on Llama-3.2-3B)
+- [x] **128K–256K+ Ultra-Long Ring / Context-Parallel Adjoint Attention (`ContextParallelAdjointEngine`):** Dynamic `eff_bias` Triton K8V4/FP16 LSE-exact distributed attention with CUDA-event stream overlap and `4.06 KB/layer` merge payload — scaling `36L` `Qwen2.5-3B` up to `262,144` tokens on dual `11 GB` RTX 2080 Ti (`1.82 GB/GPU`, `5.07×` less than FP16 which OOMs at `128K+`, `1.81×` @ `128K`, `1.51×` @ `256K`, `max_diff = 8e-6`)
+- [x] **Zero-Fork SGLang RadixAttention & HiCache Permuted Adapter (`DAGKVSGLangRadixAdapter`):** Sub-tree segment matching + GPU `R(-src)`/`R(+dst)` alignment for `MHATokenToKVPool` (`32.95 GB/s` @ 16K) and DeepSeek `MLATokenToKVPool` (`31.74 GB/s` @ 32K, `0.0` `c_kv` latent drift)
+- [x] **v0.8.x Ergonomics & Polish:** `patch_hf_model(..., device=..., dtype=...)` kwargs, Gradio 5/6 compatibility in `demo/app.py`, grouped weekly Dependabot PRs, and `tests/test_v09_flagship.py`
+
+---
+
 ## Future Hardware & Ecosystem Milestones (`v1.0.0+`)
+- [ ] **Custom Triton Paged-Attention vLLM/SGLang Kernel Dispatch at Decode:** Execute SRAM Query-Side Adjoint RoPE directly inside live `vLLM` / `SGLang` attention workers with zero HBM key re-rotation copy
+- [ ] **2-Node H200 ↔ Blackwell NVLink/100GbE RoCE Context Parallelism:** Benchmark `ContextParallelAdjointEngine` up to `512K–1M` tokens over NCCL + `100GbE RoCE` RDMA
 - [ ] **Apple Silicon M2/M3/M4 Physical Profiling:** Direct hardware benchmarking of `mlx_backend.py` on physical Apple Silicon machines
-- [ ] **128K–256K Ultra-Long Ring/Context-Parallel Adjoint Attention:** Extending Split-KV and RoCE RDMA fabrics to multi-node context parallelism
 - [ ] **Upstream PRs & Native Framework Packages:** Official `vllm-dag-kv` and `sglang-dag-kv` community plugin releases
 
 ---

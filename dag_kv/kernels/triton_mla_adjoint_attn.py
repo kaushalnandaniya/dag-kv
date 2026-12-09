@@ -22,7 +22,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .triton_adjoint_paged_attn import _supports_native_bf16, get_cos_sin_cache
+from .triton_adjoint_paged_attn import _supports_native_bf16, get_cos_sin_cache, resolve_effective_delta_bias
 
 
 @triton.jit
@@ -212,8 +212,7 @@ def triton_adjoint_mla_paged_attention(
     )
 
     cos_dt = cdt if cdt in (torch.float16, torch.bfloat16) else torch.float16
-    max_abs_delta = int(ot.abs().max().item()) if ot.numel() > 0 else 0
-    eff_bias = max(int(delta_bias), max_abs_delta + 32)
+    eff_bias = resolve_effective_delta_bias(delta_bias, ot)
     cc, sc, db = get_cos_sin_cache(
         head_dim=d_rope, base=base, max_delta=eff_bias,
         device=qn.device, dtype=cos_dt, inv_freq=inv_freq,
@@ -546,8 +545,7 @@ def triton_adjoint_mla_prefill_attention(
     vl = valid_lens_tables.to(device=qn.device, dtype=torch.int32).contiguous()
 
     cos_dt = cdt if cdt in (torch.float16, torch.bfloat16) else torch.float16
-    max_abs_delta = int(ot.abs().max().item()) if ot.numel() > 0 else 0
-    eff_bias = max(int(delta_bias), max_abs_delta + 32)
+    eff_bias = resolve_effective_delta_bias(delta_bias, ot)
     cc, sc, db = get_cos_sin_cache(
         head_dim=d_rope, base=base, max_delta=eff_bias,
         device=qn.device, dtype=cos_dt, inv_freq=inv_freq,

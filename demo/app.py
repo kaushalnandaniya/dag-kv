@@ -182,18 +182,35 @@ class _DemoState:
 
 def build_interface(state: _DemoState):
     """Constructs the Gradio Blocks UI (imports gradio lazily so unit tests stay dependency-light)."""
+    import inspect
     import gradio as gr
 
-    bench_path = Path(__file__).resolve().parent.parent / "benchmarks" / "v06_vs_vllm_results.json"
-    chart_path = Path(__file__).resolve().parent.parent / "assets" / "dag_kv_vs_vllm.png"
+    root_dir = Path(__file__).resolve().parent.parent
+    bench_candidates = [
+        root_dir / "benchmarks" / "h200_v09_flagship_results.json",
+        root_dir / "benchmarks" / "h200_vllm_v1_live_e2e_results.json",
+        root_dir / "benchmarks" / "v06_vs_vllm_results.json",
+    ]
+    chart_candidates = [
+        root_dir / "assets" / "dag_kv_v09_flagship.png",
+        root_dir / "assets" / "dag_kv_v08_systems.png",
+        root_dir / "assets" / "dag_kv_vs_vllm.png",
+    ]
+    bench_path = next((p for p in bench_candidates if p.exists()), bench_candidates[-1])
+    chart_path = next((p for p in chart_candidates if p.exists()), chart_candidates[-1])
     bench_json = bench_path.read_text(encoding="utf-8") if bench_path.exists() else "{}"
     hw_info = str(get_device_manager().summary())
 
-    with gr.Blocks(title="DAG-KV Interactive Playground", theme=gr.themes.Soft()) as demo:
+    blocks_kwargs = {"title": "DAG-KV Interactive Playground"}
+    if "theme" in inspect.signature(gr.Blocks.__init__).parameters:
+        blocks_kwargs["theme"] = gr.themes.Soft()
+
+    with gr.Blocks(**blocks_kwargs) as demo:
         gr.Markdown(
             "# ⚡ DAG-KV Interactive Playground\n"
             "Position-Decoupled Graph KV Caching with Query-Side Adjoint RoPE, "
-            "Query-Guided Global LSE Repair, GQA-SplitKV Prefill & Prompt-Lookup Speculative Decoding."
+            "Query-Guided Global LSE Repair, Zero-Fork vLLM CoW Bridge Connector, "
+            "128K Context-Parallel Ring Attention & Prompt-Lookup Speculative Decoding."
         )
 
         with gr.Tab("1. Permuted Multi-Doc RAG"):
@@ -220,13 +237,16 @@ def build_interface(state: _DemoState):
         with gr.Tab("3. Benchmarks & Hardware"):
             gr.Markdown(f"### Detected Hardware\n```text\n{hw_info}\n```")
             if chart_path.exists():
-                gr.Image(value=str(chart_path), label="Head-to-Head: Live vLLM 0.6.6 APC vs. DAG-KV")
+                gr.Image(value=str(chart_path), label="NVIDIA H200 NVL & 2-Node 100GbE RoCE Systems Benchmarks")
             gr.Code(value=bench_json, language="json", label="Verified Benchmark JSON")
 
     return demo
 
 
 def main():
+    import inspect
+    import gradio as gr
+
     parser = argparse.ArgumentParser(description="Launch the DAG-KV Interactive Gradio Playground")
     parser.add_argument("--model", type=str, default=None, help="Optional HF model ID for live GPU inference")
     parser.add_argument("--quantization", type=str, default="k8v4", choices=["none", "int8", "k8v4", "int4", "fp8"])
@@ -237,7 +257,10 @@ def main():
 
     state = _DemoState(model_id=args.model, quantization=args.quantization, cpu_demo=args.cpu_demo)
     demo = build_interface(state)
-    demo.launch(server_name=args.host, server_port=args.port)
+    launch_kwargs = {"server_name": args.host, "server_port": args.port}
+    if "theme" in inspect.signature(demo.launch).parameters and "theme" not in inspect.signature(gr.Blocks.__init__).parameters:
+        launch_kwargs["theme"] = gr.themes.Soft()
+    demo.launch(**launch_kwargs)
 
 
 if __name__ == "__main__":

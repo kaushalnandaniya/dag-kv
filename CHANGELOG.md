@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [0.9.0] — Selective CoW Bridge Repair in Zero-Fork `vLLM`, `256K` Context Parallelism & Zero-Fork `SGLang` Radix/HiCache Adapter
+
+### Added
+- **Selective Sparse CoW Bridge Repair inside Zero-Fork `DAGKVvLLMConnector` (`dag_kv/integrations/vllm_plugin.py`):**
+  - Added `enable_bridge_repair=True` (configurable `bridge_top_k`, `bridge_boundary_tokens`, `bridge_recompute_tail_blocks`), `DAGKVSegmentOp.req_id`, `select_bridge_token_positions`, `_run_sparse_cow_bridge_repair`, `_scatter_sparse_kv_positions`, and automatic piecewise Llama-3 RoPE `inv_freq` extraction (`_build_inv_freq`).
+  - Lifts permuted 8-doc RULER exact-match inside zero-fork `vLLM v1` RFC `#42082` `4D [B, KVH, BS, 2*D]` KV buffers from `0/3 → 3/3 (100% EM)` (`4K`) and `1/3 → 3/3 (100% EM)` (`6K`) on `Qwen2.5-3B-Instruct` by updating only `~3.85%–3.99%` boundary/KV-norm/Query-IDF tokens in CoW shadow positions while keeping `5.13×–6.88×` TTFT speedup (`benchmarks/bench_v09_flagship.py`), and fixes `meta-llama/Llama-3.2-3B-Instruct` to `3/3 (100% EM)` at `5.11×–10.10×`.
+- **Multi-GPU & Multi-Node `128K–256K+` Ring / Context-Parallel Adjoint Attention (`dag_kv/kernels/context_parallel.py`):**
+  - Added `ContextParallelAdjointEngine`, `ContextParallelShardState`, `local_shard_adjoint_attention_with_lse`, and `combine_context_parallel_lse` alongside dynamic `max_abs_delta` RoPE `eff_bias`, `return_lse=True`, and CUDA-event synchronization (`trust_delta_bias=True`) across `triton_adjoint_paged_attn.py` and `triton_k8v4_paged_attn.py`, plus `KVQuantizer.quantize_k8v4` / `dequantize_k8v4`.
+  - Scales 36-layer `Qwen2.5-3B` attention from `16K → 262,144 (256K)` tokens across dual RTX 2080 Ti (`cuda:0 + cuda:1`) where single-GPU FP16 (`4,608 MB` @ 128K, `9,216 MB` @ 256K) OOMs (`>10.75 GB`): `CP K8V4` uses `909.0 MB/GPU` @ 128K (`74.06 ms`, `1.81×` vs single-GPU K8V4) and `1,818.0 MB/GPU` @ 256K (`136.91 ms`, `1.51×` vs single-GPU K8V4, `5.07×` VRAM reduction vs FP16, `max_diff = 8e-6`, `4.06 KB/layer` LSE payload).
+- **Zero-Fork SGLang RadixAttention & HiCache Permuted Segment Adapter (`dag_kv/integrations/sglang_plugin.py`):**
+  - Added `DAGKVSGLangRadixAdapter`, `DAGKVSGLangHiCacheStorage`, and `SGLangSegmentMatch` supporting SGLang `MHATokenToKVPool` (`Qwen2.5-7B` 28L: `22.75–26.55 ms`, up to `32.95 GB/s` at `16K`) and DeepSeek `MLATokenToKVPool` (`DeepSeek-V2-Lite` 27L: `25.23–29.90 ms`, up to `31.74 GB/s` at `32K`, `0.0` latent `c_kv` drift) for `0% → 100%` permuted hit rate.
+- **v0.8.x Polish, Packaging & Testing (`dag_kv/integrations/huggingface.py`, `demo/app.py`, `tests/test_v09_flagship.py`):**
+  - Added explicit `device=`/`dtype=` kwargs to `DAGKVModelWrapper` & `patch_hf_model` (`examples/01_permuted_rag.py` verified end-to-end on `Qwen2.5-3B-Instruct`), grouped Dependabot PRs in `.github/dependabot.yml`, added Gradio 5/6 signature compatibility to `demo/app.py`, added `benchmarks/plot_v09_flagship.py` (`assets/dag_kv_v09_flagship.png`), and wired `tests/test_v09_flagship.py` into CI.
+
+---
+
 ## [0.8.0] — Split-KV Triton MLA Prefill, Live `vLLM 0.34.0` Segment Connector, 16K Multi-Tenant QPS & Disaggregated `100GbE RoCE`
 
 ### Added

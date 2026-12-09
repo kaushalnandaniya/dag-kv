@@ -41,7 +41,7 @@
   \textbf{Kaushal Dineshbhai Nandaniya}\\
   Department of Mathematics and Computing, DA-IICT\\
   \texttt{https://github.com/kaushalnandaniya/dag-kv}\\
-  \small PyPI: \texttt{pip install dag-kv} \quad | \quad Release v0.7.0
+  \small PyPI: \texttt{pip install dag-kv} \quad | \quad Release v0.9.0
 }
 \date{}
 
@@ -440,6 +440,41 @@ Live \texttt{vLLM 0.34 + DAGKVConnector} (14B $4\text{K}$/$8\text{K}$/$16\text{K
 \label{fig:v08_systems}
 \end{figure}
 
+\subsection{Zero-Fork CoW Bridge Repair, 256K Context Parallelism \& SGLang Adapter (v0.9.0)}
+\label{sec:v09_flagship}
+Building on the v0.8.0 zero-fork vLLM v1 segment connector, DAG-KV v0.9.0 resolves zero-bridge multi-hop EM degradation inside unmodified KV pools, scales context length to $256\text{K}$ across consumer $11$\,GB GPUs via LSE-exact Ring/Context Parallelism, and adds a zero-fork SGLang Radix/HiCache adapter (Figure~\ref{fig:v09_flagship}, Table~\ref{tab:v09_flagship}):
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt]
+  \item \textbf{Selective Sparse CoW Bridge Repair in \texttt{DAGKVvLLMConnector}:} Enabling \texttt{enable\_bridge\_repair=True} scores chunk boundaries, key-norm spikes, and Query-IDF salience across stitched segments and scatters partial forward passes solely over $\sim 3.85\%\text{--}3.99\%$ selected tokens into request-private RFC~\#42082 \texttt{4D} slots, while automatically extracting piecewise Llama-3 scaled RoPE frequencies (\texttt{\_build\_inv\_freq}). On dual RTX 2080 Ti, this lifts 8-document permuted RULER exact-match from $0/3 \to \mathbf{3/3\ (100\%)}$ at $4\text{K}$ (\textbf{$5.13\times$} TTFT: $166.53$ vs.\ $854.03$\,ms) and $1/3 \to \mathbf{3/3}$ at $6\text{K}$ (\textbf{$6.88\times$}: $196.61$ vs.\ $1{,}351.84$\,ms) on \texttt{Qwen2.5-3B-Instruct}, and delivers \textbf{$3/3$ EM} at \textbf{$5.11\times\text{--}6.19\times$} on \texttt{meta-llama/Llama-3.2-3B-Instruct}.
+  \item \textbf{$16\text{K}\text{--}256\text{K}$ Multi-GPU Ring / Context-Parallel Adjoint Attention:} \texttt{ContextParallelAdjointEngine} pairs dynamic \texttt{max\_abs\_delta} RoPE \texttt{eff\_bias} with \texttt{return\_lse=True} across \texttt{triton\_k8v4\_paged\_attn} and \texttt{triton\_adjoint\_paged\_attn} plus CUDA-event stream synchronization, merging distributed shards with only $4.06$\,KB/layer of $(O_{\mathrm{shard}}, \ell_{\mathrm{shard}})$ traffic. Across $36$ layers (\texttt{Qwen2.5-3B}) on dual $11$\,GB RTX 2080 Ti GPUs, single-GPU FP16 OOMs at $128\text{K}$ ($4.6$\,GB KV + activations) and $256\text{K}$ ($9.2$\,GB KV), whereas Dual-GPU CP \texttt{K8V4} runs at \textbf{$74.06$\,ms ($1.81\times$ vs.\ single K8V4, $909$\,MB/GPU)} at $128\text{K}$ and \textbf{$136.91$\,ms ($1.51\times$ vs.\ single K8V4, $1{,}818$\,MB/GPU)} at $256\text{K}$ ($5.07\times$ VRAM reduction vs.\ FP16, $\max|\Delta|=8.0\times 10^{-6}$).
+  \item \textbf{Zero-Fork SGLang Radix \& HiCache Permuted Adapter:} \texttt{DAGKVSGLangRadixAdapter} and \texttt{DAGKVSGLangHiCacheStorage} slice immutable segment snapshots across SGLang \texttt{MHATokenToKVPool} and DeepSeek \texttt{MLATokenToKVPool}, restoring $0\% \to 100\%$ permuted cache hits via vectorized GPU $\Rmat(-\text{src})/\Rmat(+\text{dst})$ injection at \textbf{$32.95$\,GB/s} ($26.55$\,ms at $16\text{K}$ \texttt{Qwen2.5-7B} MHA) and \textbf{$31.74$\,GB/s} ($29.90$\,ms at $32\text{K}$ \texttt{DeepSeek-V2-Lite} MLA, $0.0$ latent $c_{KV}$ drift).
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\caption{DAG-KV v0.9.0 verified evaluation on dual NVIDIA RTX 2080 Ti ($2\times 11$\,GB, \texttt{sm\_75}).}
+\label{tab:v09_flagship}
+\footnotesize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{v0.9.0 Capability} & \textbf{Baseline / Single-GPU} & \textbf{DAG-KV (v0.9.0)} & \textbf{Verified Gain / Parity} \\
+\midrule
+Zero-Fork vLLM CoW Bridge (\texttt{Qwen2.5-3B} 4K/6K) & 854.0 / 1,351.8\,ms (0/3--1/3 @ 0\%) & \textbf{166.53 / 196.61\,ms} (3.85--3.99\%) & \textbf{5.13$\times$ / 6.88$\times$ | 3/3 (100\% EM)} \\
+Zero-Fork vLLM Scaled RoPE (\texttt{Llama-3.2-3B} 4K/6K) & 965.3 / 1,579.5\,ms Dense & \textbf{189.09 / 255.09\,ms} (CoW Bridge) & \textbf{5.11$\times$ / 6.19$\times$ | 3/3 (100\% EM)} \\
+Dual-GPU CP \texttt{K8V4} (36L, $128\text{K}$ / $256\text{K}$) & FP16 OOM / 133.8--206.4\,ms & \textbf{74.06 / 136.91\,ms} (909/1,818\,MB/GPU) & \textbf{1.81$\times$ / 1.51$\times$ | 5.07$\times$ VRAM | 8e-6} \\
+Zero-Fork SGLang Radix (MHA 16K / MLA 32K) & 0\% Permuted Hit & \textbf{26.55\,ms / 29.90\,ms} (100\% hit) & \textbf{32.95 / 31.74\,GB/s} ($0.0$ MLA drift) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/dag_kv_v09_flagship.png}
+\caption{DAG-KV v0.9.0 flagship evaluation on dual RTX 2080 Ti ($2\times 11$\,GB): (A) Zero-fork \texttt{DAGKVvLLMConnector} Selective CoW Bridge Repair ($0/3 \to 3/3$ EM); (B--C) $16\text{K}\to 256\text{K}$ Dual-GPU \texttt{ContextParallelAdjointEngine} latency \& per-GPU VRAM vs.\ FP16 OOM; (D) Zero-fork \texttt{DAGKVSGLangRadixAdapter} MHA \& DeepSeek MLA injection bandwidth.}
+\label{fig:v09_flagship}
+\end{figure}
+
 % ============================================================================
 \section{Discussion and Limitations}
 \label{sec:limitations}
@@ -448,13 +483,13 @@ Live \texttt{vLLM 0.34 + DAGKVConnector} (14B $4\text{K}$/$8\text{K}$/$16\text{K
 As Tables~\ref{tab:vllm_h2h} and~\ref{tab:h200_vllm} demonstrate, DAG-KV's Hybrid Prefix-Chain Bypass stores compact post-repair bridge-token KV deltas per leading chunk chain (pinning zero BlockManager pool blocks) and restores them via a single vectorized scatter in $<0.5$\,ms---matching C++ \texttt{vllm 0.6.6} within $2.1$\,ms on RTX 2080 Ti ($54.0$\,ms vs.\ $51.9$\,ms), beating \texttt{vllm 0.34.0} on H200 at $18.5\text{K}$ ($25.0$\,ms vs.\ $32.3$\,ms), and matching \texttt{sglang 1.0.0} within $0.47$\,ms ($24.6$\,ms).
 
 \paragraph{Hardware Scope.}
-While DAG-KV v0.8.0 is validated end-to-end across Turing (\texttt{sm\_75}), Hopper H200 (\texttt{sm\_90}), Blackwell RTX PRO 6000 (\texttt{sm\_120}), live \texttt{vllm 0.34.0} (including \texttt{DAGKVConnector} E2E), live \texttt{sglang 1.0.0}, $16\text{K}$ Poisson serving, $N=111$ LongBench vs.\ CacheBlend, $32\text{B}$ models, real \texttt{DeepSeek-V2-Lite} MLA, and live 2-node disaggregated 100GbE RoCE RDMA, physical Apple Silicon M-series Metal/MLX hardware profiling and extending custom selective-bridge FlashAttention kernels directly inside vLLM v1 (so \texttt{DAGKVConnector} matches \texttt{AutoDAGKVEngine}'s $100\%$ EM without zero-bridge drift) remain compelling directions for future work.
+While DAG-KV v0.9.0 is validated end-to-end across Turing (\texttt{sm\_75}), Hopper H200 (\texttt{sm\_90}), Blackwell RTX PRO 6000 (\texttt{sm\_120}), live \texttt{vllm 0.34.0} (\texttt{DAGKVConnector} + Selective CoW Bridge Repair), zero-fork \texttt{DAGKVSGLangRadixAdapter}, $256\text{K}$ dual-GPU Context Parallelism, $16\text{K}$ Poisson serving, $N=111$ LongBench vs.\ CacheBlend, $32\text{B}$ models, real \texttt{DeepSeek-V2-Lite} MLA, and live 2-node disaggregated 100GbE RoCE RDMA, physical Apple Silicon M-series Metal/MLX profiling and executing custom SRAM-side Adjoint FlashAttention kernels directly inside upstream vLLM/SGLang decode workers without HBM key re-rotation remain compelling directions for future work.
 
 % ============================================================================
 \section{Conclusion}
 \label{sec:conclusion}
 DAG-KV generalizes LLM KV caching from fragile left-to-right prefix trees into a position-decoupled, AST-aware directed acyclic graph over immutable shared memory.
-By uniting Query-Side Adjoint RoPE for both standard GQA/MHA and compressed DeepSeek MLA latents, exact Layer-1 LSE drift bounds with submodular CoW bridge repair, fused K8V4/Triton/CUDA-Graph execution, zero-fork vLLM plugin integration, and a 4-tier cluster KV fabric, DAG-KV eliminates the permutation and mid-file-edit latency cliffs of modern LLM serving while preserving full generation fidelity.
+By uniting Query-Side Adjoint RoPE for both standard GQA/MHA and compressed DeepSeek MLA latents, exact Layer-1 LSE drift bounds with submodular and zero-fork CoW bridge repair, $256\text{K}$ LSE-exact Context Parallelism, fused K8V4/Triton/CUDA-Graph execution, zero-fork vLLM and SGLang adapters, and a 4-tier cluster KV fabric, DAG-KV eliminates permutation and mid-file-edit latency cliffs up to $32\text{B}$ parameters and $256\text{K}$ context while preserving full generation fidelity.
 
 \bibliographystyle{plain}
 \bibliography{references}

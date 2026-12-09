@@ -30,6 +30,8 @@ class DAGKVModelWrapper:
         bridge_strategy: str = "submodular",
         pyramid_schedule: Optional[List[Tuple[int, float]]] = None,
         disk_store: Optional[object] = None,
+        device: Optional[Union[str, torch.device]] = None,
+        dtype: Optional[torch.dtype] = None,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -45,6 +47,13 @@ class DAGKVModelWrapper:
                 self.shard_config.dtype = p.dtype
             except StopIteration:
                 pass
+            if device is not None and str(device) != "auto":
+                dev_obj = torch.device(device)
+                self.shard_config.device = dev_obj
+                self.shard_config.kv_device = dev_obj
+                self.shard_config.prefill_device = dev_obj
+            if dtype is not None:
+                self.shard_config.dtype = dtype
             self.shard_config.max_num_blocks = max_num_blocks
             self.shard_config.bridge_top_k = bridge_top_k
             if quantization != "none":

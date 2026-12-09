@@ -47,3 +47,8 @@ ENV/
 *.blg
 *.synctex.gz
 benchmarks/pareto_results.json
+
+# Local video generation scratch & raw MP4 renders
+assets/_video_src/
+assets/*.mp4
+assets/generate_*_video.py

@@ -49,6 +49,7 @@ VLLM_PNG = ROOT / "assets" / "dag_kv_vs_vllm.png"
 H200_PNG = ROOT / "assets" / "dag_kv_h200_blackwell.png"
 V1_FLAGSHIP_PNG = ROOT / "assets" / "dag_kv_v1_flagship.png"
 V08_SYSTEMS_PNG = ROOT / "assets" / "dag_kv_v08_systems.png"
+V09_FLAGSHIP_PNG = ROOT / "assets" / "dag_kv_v09_flagship.png"
 
 
 def _register_paper_fonts():
@@ -181,11 +182,11 @@ def build_paper():
     )
     tbl_hdr_style = ParagraphStyle(
         "TblHdr", parent=styles["Normal"], fontName=F_BOLD,
-        fontSize=7.6, leading=9.4, alignment=TA_LEFT, textColor=colors.white,
+        fontSize=7.4, leading=8.8, alignment=TA_LEFT, textColor=colors.white,
     )
     tbl_cell_style = ParagraphStyle(
         "TblCell", parent=styles["Normal"], fontName=F_REG,
-        fontSize=7.5, leading=9.0, alignment=TA_LEFT, textColor=colors.HexColor("#111827"),
+        fontSize=7.1, leading=8.4, alignment=TA_LEFT, textColor=colors.HexColor("#111827"),
     )
 
     k_res = eval_data.get("kernels", {})
@@ -217,7 +218,7 @@ def build_paper():
     story.append(Paragraph(
         "<b>Kaushal Dineshbhai Nandaniya</b><br/>"
         "Department of Mathematics and Computing, DA-IICT<br/>"
-        f"<font color='#1D4ED8'>https://github.com/kaushalnandaniya/dag-kv</font>  |  Release v0.8.0  |  arXiv Preprint: {code('paper/dag_kv_arxiv_preprint.pdf')}",
+        f"<font color='#1D4ED8'>https://github.com/kaushalnandaniya/dag-kv</font>  |  Release v0.9.0  |  arXiv Preprint: {code('paper/dag_kv_arxiv_preprint.pdf')}",
         author_style,
     ))
     story.append(HRFlowable(width="100%", thickness=0.7, color=colors.HexColor("#CBD5E1"), spaceAfter=5))
@@ -409,7 +410,7 @@ def build_paper():
 
     if V08_SYSTEMS_PNG.exists():
         # Preserve native 15.8:10.4 aspect ratio
-        s_w = 5.45 * inch
+        s_w = 4.95 * inch
         s_h = s_w / (15.8 / 10.4)
         s_img = Image(str(V08_SYSTEMS_PNG), width=s_w, height=s_h)
         s_img.hAlign = "CENTER"
@@ -446,9 +447,40 @@ def build_paper():
             ),
         ]))
 
-    # Table 1: Verified Multi-Generation Benchmarks (v0.8.0 — H200 NVL, Blackwell RTX PRO 6000 & Dual RTX 2080 Ti)
+    if V09_FLAGSHIP_PNG.exists():
+        f9_w = 4.95 * inch
+        f9_h = f9_w / (15.8 / 10.6)
+        f9_img = Image(str(V09_FLAGSHIP_PNG), width=f9_w, height=f9_h)
+        f9_img.hAlign = "CENTER"
+        story.append(KeepTogether([
+            f9_img,
+            Paragraph(
+                "Figure 3: DAG-KV v0.9.0 upgrades on Dual NVIDIA RTX 2080 Ti (2×11 GB): (A) Zero-fork DAGKVvLLMConnector Selective CoW Bridge Repair (~3.9% tokens, lifting Qwen2.5-3B 0/3 → 3/3 EM @ 5.13×–6.88× &amp; Llama-3.2-3B 3/3 EM); (B–C) 16K→256K Dual-GPU ContextParallelAdjointEngine (5.07× VRAM savings vs FP16 OOM, 1.81× @ 128K, 1.51× @ 256K, 8e-6 parity); (D) Zero-fork DAGKVSGLangRadixAdapter (32.95 GB/s MHA, 31.74 GB/s DeepSeek MLA).",
+                caption_style,
+            ),
+        ]))
+
+    # Table 1: Verified Multi-Generation Benchmarks (v0.9.0 — H200 NVL, Blackwell RTX PRO 6000 & Dual RTX 2080 Ti)
     raw_rows = [
-        ["Benchmark / Configuration (H200, Blackwell & 2080 Ti)", "Baseline", "DAG-KV (v0.8.0)", "Gain / Fidelity"],
+        ["Benchmark / Configuration (H200, Blackwell & 2080 Ti)", "Baseline", "DAG-KV (v0.9.0)", "Gain / Fidelity"],
+        [
+            "Zero-Fork vLLM CoW Bridge (Qwen2.5-3B / Llama-3.2-3B, 4K–6K)",
+            "854–1,580 ms (0/3–1/3 EM)",
+            "<b>166.5–255.1 ms (~3.9% CoW)</b>",
+            "<b>5.11×–6.88× | 3/3 (100% EM)</b>",
+        ],
+        [
+            "Dual-GPU 256K CP K8V4 Adjoint (36L Qwen2.5-3B, cuda:0+1)",
+            "FP16 OOM / 206.4 ms K8V4",
+            "<b>136.91 ms (1,818 MB/GPU)</b>",
+            "<b>1.51× vs K8V4 | 5.07× VRAM (8e-6)</b>",
+        ],
+        [
+            "Zero-Fork SGLang Radix/HiCache (Qwen-7B MHA / DeepSeek MLA)",
+            "0% Permuted Prefix Hit",
+            "<b>26.55 ms (16K) / 29.90 ms (32K)</b>",
+            "<b>32.95 / 31.74 GB/s | 0.0 MLA drift</b>",
+        ],
         [
             "H200 Split-KV Triton MLA Prefill (DeepSeek-V2-Lite 27L, 4K/16K/64K)",
             "58.2 / 64.1 / 97.2 ms (PT)",
@@ -582,15 +614,15 @@ def build_paper():
         ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
         ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("TOPPADDING", (0, 0), (-1, -1), 1.4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 1.4),
+        ("TOPPADDING", (0, 0), (-1, -1), 1.0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 1.0),
         ("LEFTPADDING", (0, 0), (-1, -1), 4.0),
         ("RIGHTPADDING", (0, 0), (-1, -1), 4.0),
     ]))
     story.append(KeepTogether([
         tbl1,
         Paragraph(
-            "Table 1: Verified v0.8.0 multi-generation empirical evaluation across NVIDIA H200 NVL (141 GB, sm_90), RTX PRO 6000 Blackwell (96 GB, sm_120), 2-node 100GbE RoCE RDMA fabric (bnxt_re0), and dual RTX 2080 Ti (sm_75) — covering Split-KV Triton MLA prefill, live zero-fork vLLM 0.34.0 + DAGKVConnector, 16K Poisson serving QPS, disaggregated 100GbE RoCE serving, LongBench vs. CacheBlend-15%, Qwen2.5-32B, and DeepSeek-V2-Lite-Chat.",
+            "Table 1: Verified v0.9.0 multi-generation empirical evaluation across NVIDIA H200 NVL (141 GB, sm_90), RTX PRO 6000 Blackwell (96 GB, sm_120), 2-node 100GbE RoCE RDMA fabric (bnxt_re0), and dual RTX 2080 Ti (sm_75) — covering v0.9.0 zero-fork vLLM CoW Bridge Repair, 256K Dual-GPU Context Parallelism, zero-fork SGLang Radix/HiCache adapter, Split-KV MLA, QPS, and disaggregated RoCE.",
             caption_style,
         ),
     ]))
@@ -601,9 +633,9 @@ def build_paper():
         "DAG-KV reframes KV caching from a fragile left-to-right prefix heuristic into a position-decoupled, "
         "AST-aware directed acyclic graph over read-only shared memory. By unifying Query-Side Adjoint RoPE "
         "in GQA-grouped Split-KV &amp; absorbed DeepSeek MLA Triton kernels, exact Layer-1 Q<sub>1</sub> LSE probing with "
-        "submodular pyramid repair, Native FP8/K8V4 quantization, lossless speculative decoding, CUDA Graphs, zero-fork vLLM v1 "
-        "plugin integration, and a 100GbE RoCE RDMA cluster KV fabric, DAG-KV eliminates permutation and edit latency cliffs "
-        "across GQA and MLA architectures up to 32B parameters and 64K context without sacrificing generation fidelity.",
+        "submodular pyramid &amp; zero-fork vLLM CoW bridge repair, 256K multi-GPU Context Parallelism, zero-fork SGLang "
+        "Radix/HiCache adaptation, Native FP8/K8V4 quantization, lossless speculative decoding, CUDA Graphs, and a 100GbE "
+        "RoCE RDMA cluster KV fabric, DAG-KV eliminates permutation and edit latency cliffs up to 32B parameters and 256K context.",
         body_style,
     ))
 
@@ -618,7 +650,7 @@ def build_paper():
         "[7] Y. Bai et al. LongBench: A bilingual, multitask benchmark for long context understanding. <i>ACL</i>, 2024.",
         "[8] DeepSeek-AI. DeepSeek-V2: A strong, economical, and efficient mixture-of-experts language model. <i>arXiv:2405.04434</i>, 2024.",
     ]
-    ref_style = ParagraphStyle("Ref", parent=body_style, fontSize=8.3, leading=10.8, leftIndent=16, firstLineIndent=-16, spaceAfter=1.8)
+    ref_style = ParagraphStyle("Ref", parent=body_style, fontSize=8.0, leading=10.0, leftIndent=16, firstLineIndent=-16, spaceAfter=1.2)
     for r in refs:
         story.append(Paragraph(r, ref_style))
 

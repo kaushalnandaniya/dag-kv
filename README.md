@@ -34,11 +34,11 @@ DAG-KV stores document and AST-symbol KV blocks in a **100% read-only, zero-copy
 
 ## Latest News
 
-- **`v0.8.0` Released** ([Changelog](https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md) · [Benchmarks](https://kaushalnandaniya.github.io/dag-kv/benchmarks/)):
-  - **Fused Split-KV Triton Absorbed MLA Prefill Kernel (`triton_adjoint_mla_prefill_attention`)**: Reuses a single `c_kv` SRAM tile for both `K` and `V` (`2×` lower HBM traffic), delivering **`14.59×` (`4K`) → `5.72×` (`16K`) → `2.35×` (`64K`)** faster 27-layer `DeepSeek-V2-Lite` prefill (`max_diff <= 1.5e-5`) and **`8.89×`** native KV compression.
-  - **Live Zero-Fork `vLLM 0.34.0` Permuted Segment Connector (`DAGKVvLLMConnector`)**: Supports vLLM RFC `#42082` `4D [B, KVH, BS, 2*D]` layouts & `R(-src_pos)` / `R(+dst_pos)` GPU RoPE alignment — lifting unpatched `vLLM 0.34.0` from **`0%` → `100%`** permuted segment hit and cutting `Qwen2.5-14B` TTFT by **`6.08×` (`4K`), `10.90×` (`8K`), and `18.00×` (`16K`: `50.3 ms` vs. `904.7 ms`)**.
-  - **16K Multi-Tenant Poisson Serving QPS (`Qwen2.5-14B`, H200)**: Cuts `8 QPS` P99 TTFT from `21.24 s` (vLLM APC, `1.00 req/s`) and `22.04 s` (SGLang Radix, `0.97 req/s`) to **`10.23 s` (`1.84 req/s`, `100% EM`)** with `DAG-KV K8V4 + Bridge`, and **`1.06 s` (`6.62 req/s`, `20.0×` lower P99)** with `vLLM 0.34.0 + DAGKVConnector`.
-  - **End-to-End 2-Node `100GbE RoCE` Disaggregated Serving (`DisaggregatedRDMAWorker`)**: Ships `337.68 MB` of quantized `K8V4` `18.5K` chunks + Layer-1 `Q_1`/LSE probes from **H200 → Blackwell (`bnxt_re0`)** in `66.4 ms` (`39.72 Gbps`), serving permuted queries on Blackwell with **zero local prefill** in **`98.86 ms` warm (`5.99×`) / `165.28 ms` cold (`3.58×`)**.
+- **`v0.9.0` Released** ([Changelog](https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md) · [Benchmarks](https://kaushalnandaniya.github.io/dag-kv/benchmarks/)):
+  - **Selective Sparse CoW Bridge Repair inside Zero-Fork `DAGKVvLLMConnector`:** Recomputes only `~3.85%–3.99%` boundary/KV-norm/Query-IDF tokens across vLLM RFC `#42082` `4D` KV buffers with piecewise Llama-3 scaled RoPE (`_build_inv_freq`), lifting permuted `Qwen2.5-3B` 8-doc RULER from `0/3 → 3/3 (100% EM)` (`4K`, **`5.13×`** TTFT) and `1/3 → 3/3 (100% EM)` (`6K`, **`6.88×`** TTFT), plus **`3/3 (100% EM)`** at `5.11×–6.19×` on `Llama-3.2-3B`.
+  - **128K–256K+ Ring / Context-Parallel Adjoint Attention (`ContextParallelAdjointEngine`):** Dynamic RoPE `eff_bias` (`return_lse=True`) + CUDA-event overlap scales 36-layer `Qwen2.5-3B` up to **`262,144` (`256K`) tokens** across dual `11 GB` RTX 2080 Ti GPUs (`1,818 MB/GPU`, `5.07×` less VRAM than FP16 which OOMs at `>=128K`), delivering **`1.81×` (`128K`: `74.06 ms`)** and **`1.51×` (`256K`: `136.91 ms`)** speedup over single-GPU K8V4 (`max_diff = 8e-6`, `4.06 KB/layer` merge payload).
+  - **Zero-Fork SGLang Radix & HiCache Adapter (`DAGKVSGLangRadixAdapter`):** Sub-tree segment matching + GPU `R(-src)`/`R(+dst)` alignment across `MHATokenToKVPool` (`Qwen2.5-7B` 28L: **`32.95 GB/s`** @ `16K`, `26.55 ms`) and DeepSeek `MLATokenToKVPool` (`DeepSeek-V2-Lite` 27L: **`31.74 GB/s`** @ `32K`, `29.90 ms`, `0.0` `c_kv` drift) for `0% → 100%` permuted hit rate.
+- **`v0.8.0` Released** ([Changelog](https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md)): Split-KV Triton MLA prefill (`14.59×`–`2.35×` on `DeepSeek-V2-Lite` H200), live zero-fork `vLLM 0.34.0 + DAGKVConnector` (`6.08×`–`18.00×` on 14B), `16K` multi-tenant Poisson QPS (`6.62 req/s`), and live 2-node `100GbE RoCE` disaggregated serving (`39.72 Gbps`, `5.99×` warm).
 - **`v0.7.1` Released** ([Changelog](https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md)): PEP 561 `py.typed` typing marker, full PyPI metadata, `CITATION.cff`, dedicated [Benchmarks Docs](https://kaushalnandaniya.github.io/dag-kv/benchmarks/), and Ruff + packaging CI gates.
 - **`v0.7.0` Released** ([Release Notes](https://github.com/kaushalnandaniya/dag-kv/blob/main/docs/launch_post.md)): Beats `vLLM 0.34.0` APC (`4.77×`), `SGLang 1.0.0` (`4.29×`), and **CacheBlend-15%** on LongBench `N=111` (`40.70` vs `40.36` @ `2.10×` faster); `Qwen2.5-32B` (`10.03×`); `10.44 GB/s` RoCE RDMA.
 
@@ -105,13 +105,26 @@ dag-kv serve --host 0.0.0.0 --port 8000 \
 dag-kv mcp --model Qwen/Qwen2.5-3B-Instruct --quantization k8v4
 ```
 
-### 3. Zero-Fork vLLM v0 & v1 Plugin
+### 3. Zero-Fork vLLM (`v0`/`v1` + CoW Bridge) & SGLang Radix / HiCache Adapters
 
-`dag-kv` auto-registers via the `vllm.general_plugins` entry point (`KVConnectorBase_V1` + `vllm.v1.attention.backend.AttentionBackend` — live-verified on `vLLM 0.34.0` H200 with `0.0` KV roundtrip diff). See [Integrations Docs](https://kaushalnandaniya.github.io/dag-kv/integrations/) and [`examples/05_vllm_kv_connector.py`](https://github.com/kaushalnandaniya/dag-kv/blob/main/examples/05_vllm_kv_connector.py) for LangChain, LlamaIndex, vLLM, and MCP recipes.
+`dag-kv` auto-registers via the `vllm.general_plugins` entry point (`KVConnectorBase_V1` + `vllm.v1.attention.backend.AttentionBackend` with `enable_bridge_repair=True` for `3/3 (100%)` EM) and provides `DAGKVSGLangRadixAdapter` / `DAGKVSGLangHiCacheStorage` for SGLang MHA & DeepSeek MLA pools, plus `ContextParallelAdjointEngine` for `128K–256K+` multi-GPU scaling. See [Integrations Docs](https://kaushalnandaniya.github.io/dag-kv/integrations/) and [`examples/05_vllm_kv_connector.py`](https://github.com/kaushalnandaniya/dag-kv/blob/main/examples/05_vllm_kv_connector.py).
 
 ---
 
-## Headline Benchmarks (`v0.8.0`)
+## Headline Benchmarks (`v0.9.0` & `v0.8.0`)
+
+<div align="center">
+  <img src="https://raw.githubusercontent.com/kaushalnandaniya/dag-kv/main/assets/dag_kv_v09_flagship.png" alt="DAG-KV v0.9.0 Flagship Benchmarks: Zero-Fork CoW Bridge Repair, 256K Context Parallelism & SGLang Adapter" width="96%" />
+</div>
+
+### `v0.9.0` Zero-Fork CoW Bridge, `256K` Context Parallel & SGLang Suites (Dual RTX 2080 Ti)
+
+| `v0.9.0` Capability (`Dual 11 GB RTX 2080 Ti`) | Baseline | **DAG-KV (`v0.9.0`)** | Verified Gain / Fidelity |
+|---|---|---|---|
+| **Zero-Fork `vLLM` CoW Bridge (`Qwen2.5-3B` `4K`/`6K`)** | `854.0` / `1,351.8 ms` Dense (`0/3`–`1/3` @ `0%` br.) | **`166.5` / `196.6 ms`** (`~3.9%` CoW Bridge) | **`5.13×` / `6.88×` TTFT \| `3/3 (100% EM)`** |
+| **Zero-Fork `vLLM` Scaled RoPE (`Llama-3.2-3B` `4K`/`6K`)** | `965.3` / `1,579.5 ms` Dense | **`189.1` / `255.1 ms`** (`~3.9%` CoW Bridge) | **`5.11×` / `6.19×` TTFT \| `3/3 (100% EM)`** |
+| **Dual-GPU `ContextParallelAdjointEngine` (`128K` / `256K`, `36L`)** | FP16 **OOM (`>10.75 GB`)** \| Single K8V4 `133.8` / `206.4 ms` | **`74.06` / `136.91 ms`** (`909` / `1,818 MB/GPU`) | **`1.81×` / `1.51×` vs K8V4 \| `5.07×` VRAM \| `8e-6` diff** |
+| **Zero-Fork `DAGKVSGLangRadixAdapter` (MHA `16K` / MLA `32K`)** | `0%` Permuted Prefix Hit | **`26.55 ms` (`32.95 GB/s`) / `29.90 ms` (`31.74 GB/s`)** | **`100%` hit \| `0.0` MLA latent `c_kv` drift** |
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/kaushalnandaniya/dag-kv/main/assets/dag_kv_v08_systems.png" alt="DAG-KV v0.8.0 Production Systems Benchmarks on H200 NVL and 2-Node 100GbE RoCE" width="96%" />
@@ -185,9 +198,9 @@ flowchart LR
 | **Model Families** | Qwen-2 / 2.5 / 3 (QK-Norm), Llama-2 / 3 / 3.2, DeepSeek-V2 / V3 / R1 (**Absorbed MLA** `DeepSeekMLADAGKVEngine`), Mistral / Mixtral (SWA), Gemma-2 (logit softcapping + alternating SWA) |
 | **Hardware & Backends** | NVIDIA CUDA (`sm_75` Turing → `sm_90` Hopper → `sm_120` Blackwell, Triton JIT), AMD ROCm (Triton), Apple Silicon (`mlx_backend.py` + MPS), Host CPU (vectorized PyTorch fallback) |
 | **KV Compression** | `none` (FP16/BF16), Native `fp8` (`sm_89+`), `int8` (`1.97×`), **`k8v4`** (`2.53×`, default), `int4` (`3.05×`), Native Absorbed MLA (`8.89×`) |
-| **Parallelism & Serving** | Single-GPU, Megatron Tensor Parallelism (`TP=2`), Dual-GPU Ping-Pong Pipeline, CUDA Graph Decode, Prompt-Lookup Speculative Decoding, Batched Ragged Prefill, OpenAI SSE Server |
+| **Parallelism & Serving** | Single-GPU, `128K–256K+` Ring / Context-Parallel (`ContextParallelAdjointEngine`), Megatron `TP=2`, Ping-Pong Pipeline, CUDA Graph Decode, Speculative Decoding, OpenAI SSE Server |
 | **Storage & Cluster Fabric** | HBM → `PinnedCPUPool` → NVMe `DiskKVCache` (`SCHEMA_VERSION=1.0`) → `NCCLRDMAKVStore` (100GbE RoCE/IB), `BinaryStreamKVStore`, `NIXLRDMAKVStore`, `SharedHTTPKVStore`, Redis, S3 |
-| **Ecosystem Integrations** | Zero-fork **vLLM v0 & v1 Plugin**, **Hugging Face**, **LangChain**, **LlamaIndex**, **MCP Server (`dag-kv mcp`)**, **Tree-sitter / Python AST**, **OpenTelemetry & Prometheus/Grafana** |
+| **Ecosystem Integrations** | Zero-fork **vLLM v0 & v1 (`DAGKVvLLMConnector` + CoW Bridge)**, **SGLang Radix/HiCache (`DAGKVSGLangRadixAdapter`)**, **Hugging Face**, **LangChain**, **LlamaIndex**, **MCP (`dag-kv mcp`)**, **Tree-sitter / Python AST**, **OpenTelemetry** |
 
 ---
 
@@ -215,7 +228,7 @@ If you use DAG-KV in your research or serving stack, please cite our work (also 
   title   = {{DAG-KV: Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE and LSE-Bounded Sparse Bridge Repair}},
   author  = {Nandaniya, Kaushal Dineshbhai},
   year    = {2026},
-  version = {0.8.0},
+  version = {0.9.0},
   url     = {https://github.com/kaushalnandaniya/dag-kv}
 }
 ```

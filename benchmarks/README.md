@@ -2,6 +2,12 @@
 
 This directory contains all benchmark drivers, figure generators, and verified JSON result artifacts used in the DAG-KV repository and research paper.
 
+## Flagship `v0.9.0` Suites (Zero-Fork CoW Bridge, `256K` Context Parallel & SGLang Adapter)
+
+| Suite | Script | Verified Artifact(s) |
+|---|---|---|
+| **Selective CoW Bridge Repair in `DAGKVvLLMConnector` (`Qwen2.5-3B` & `Llama-3.2-3B`), `16K→256K` Dual-GPU `ContextParallelAdjointEngine` (`K8V4`), and Zero-Fork `DAGKVSGLangRadixAdapter` (MHA & DeepSeek MLA)** | [`bench_v09_flagship.py`](bench_v09_flagship.py) | [`v09_flagship_results.json`](v09_flagship_results.json) |
+
 ## Flagship `v0.8.0` Systems Suites (H200 NVL & 2-Node `100GbE RoCE`)
 
 | Suite | Script | Verified Artifact(s) |
@@ -40,7 +46,9 @@ ulimit -l unlimited
 NCCL_IB_HCA=bnxt_re0 NCCL_IB_GID_INDEX=0 NCCL_NET_GDR_LEVEL=0 NCCL_DMABUF_ENABLE=0 \
   python3 benchmarks/bench_multinode_rdma_100g.py --mode nccl --rank 0 --master-addr <NODE_A_IP>
 
-# 5. Regenerate publication figures from verified JSON artifacts
+# 5. Reproduce v0.9.0 flagship benchmarks & regenerate publication figures from verified JSON artifacts
+python3 benchmarks/bench_v09_flagship.py
+python3 benchmarks/plot_v09_flagship.py
 python3 benchmarks/plot_v08_systems.py
 python3 benchmarks/plot_v1_flagship.py
 python3 benchmarks/plot_cluster_flagship.py
