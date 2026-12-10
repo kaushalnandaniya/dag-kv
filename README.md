@@ -10,9 +10,11 @@
 [![Python](https://img.shields.io/pypi/pyversions/dag-kv)](https://pypi.org/project/dag-kv/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](https://github.com/kaushalnandaniya/dag-kv/blob/main/LICENSE)
 [![Paper](https://img.shields.io/badge/Paper-Preprint%20PDF-b31b1b)](https://github.com/kaushalnandaniya/dag-kv/blob/main/paper/dag_kv_arxiv_preprint.pdf)
+[![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Live%20Playground-FFD21E)](https://huggingface.co/spaces/kaushalnandaniya/dag-kv)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/kaushalnandaniya/dag-kv/blob/main/examples/dag_kv_colab_demo.ipynb)
 
 <p>
+  <a href="https://huggingface.co/spaces/kaushalnandaniya/dag-kv"><b>Live Playground</b></a> &nbsp;·&nbsp;
   <a href="https://kaushalnandaniya.github.io/dag-kv/"><b>Docs</b></a> &nbsp;·&nbsp;
   <a href="https://kaushalnandaniya.github.io/dag-kv/quickstart/"><b>Quickstart</b></a> &nbsp;·&nbsp;
   <a href="https://kaushalnandaniya.github.io/dag-kv/benchmarks/"><b>Full Benchmarks</b></a> &nbsp;·&nbsp;
