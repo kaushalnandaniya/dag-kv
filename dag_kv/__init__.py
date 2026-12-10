@@ -62,6 +62,12 @@ from .models.cuda_graph_runner import CUDAGraphDecodeRunner
 from .models.deepseek_engine import DeepSeekDAGKVEngine, adjoint_mla_paged_attention
 from .models.deepseek_mla_engine import DeepSeekMLADAGKVEngine, adjoint_mla_prefill_attention
 from .models.gemma_engine import Gemma2DAGKVEngine
+from .models.hybrid_deltanet_engine import (
+    HybridCanonicalChunk,
+    HybridDeltaNetDAGKVEngine,
+    apply_partial_rope_delta,
+    compute_gated_deltanet_chunk_operator,
+)
 from .models.llama_engine import LlamaDAGKVEngine
 from .models.mistral_engine import MistralDAGKVEngine
 from .models.qwen2_dag_patch import Qwen2DAGKVEngine
@@ -159,6 +165,10 @@ __all__ = [
     "LlamaDAGKVEngine",
     "MistralDAGKVEngine",
     "Gemma2DAGKVEngine",
+    "HybridCanonicalChunk",
+    "HybridDeltaNetDAGKVEngine",
+    "apply_partial_rope_delta",
+    "compute_gated_deltanet_chunk_operator",
     "DeepSeekDAGKVEngine",
     "DeepSeekMLADAGKVEngine",
     "adjoint_mla_paged_attention",
