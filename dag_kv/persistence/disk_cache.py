@@ -41,6 +41,7 @@ class DiskKVCache:
         store_layer1_lse_only: bool = True,
         remote_store: Optional[Any] = None,
         remote_write_through: bool = True,
+        lazy_spill: bool = False,
     ):
         if cache_dir is None:
             base_dir = Path.home() / ".cache" / "dag-kv" / "canonical_chunks"
@@ -55,11 +56,13 @@ class DiskKVCache:
         self.store_layer1_lse_only = store_layer1_lse_only
         self.remote_store = remote_store
         self.remote_write_through = remote_write_through
+        self.lazy_spill = lazy_spill
 
         self._meta_file = self.cache_dir / "index.json"
         self._index: Dict[str, Dict] = self._load_index()
         self.disk_evictions: int = 0
         self.spill_writes: int = 0
+        self.spill_loads: int = 0
         self.remote_hits: int = 0
         self.remote_puts: int = 0
 
@@ -251,14 +254,36 @@ class DiskKVCache:
 
         if path_st.exists() and _HAS_SAFETENSORS:
             tensors = safetensors.torch.load_file(str(path_st), device="cpu")
-            entry = self._index.get(chunk_id, {})
-            length = int(entry.get("length", tensors["token_ids"].shape[0] if "token_ids" in tensors else 0))
+            entry = dict(self._index.get(chunk_id, {}))
+            if not entry or "quantization" not in entry:
+                try:
+                    with safetensors.safe_open(str(path_st), framework="pt", device="cpu") as sf:
+                        st_meta = sf.metadata() or {}
+                    for k, v in st_meta.items():
+                        entry.setdefault(k, v)
+                except Exception:
+                    pass
+            length = int(
+                entry.get(
+                    "length",
+                    tensors["token_ids"].shape[0]
+                    if "token_ids" in tensors
+                    else (tensors["k_stored"].shape[2] if "k_stored" in tensors else 0),
+                )
+            )
             file_meta = self._validate_and_migrate_meta(entry)
         elif path_pt.exists():
             data = torch.load(path_pt, map_location="cpu", weights_only=False)
             tensors = data["tensors"]
             file_meta = self._validate_and_migrate_meta(data.get("meta", {}))
-            length = int(file_meta.get("length", tensors["token_ids"].shape[0] if "token_ids" in tensors else 0))
+            length = int(
+                file_meta.get(
+                    "length",
+                    tensors["token_ids"].shape[0]
+                    if "token_ids" in tensors
+                    else (tensors["k_stored"].shape[2] if "k_stored" in tensors else 0),
+                )
+            )
         else:
             return None
 
@@ -276,21 +301,29 @@ class DiskKVCache:
                 "v_scales": tensors.get("v_scales"),
             }
             meta_out = dict(file_meta)
+            if isinstance(file_meta.get("user_metadata"), dict):
+                for uk, uv in file_meta["user_metadata"].items():
+                    meta_out.setdefault(uk, uv)
             meta_out["_prequantized"] = preq
             lse_l1 = tensors.get("lse_layer1")
             tok_ids = tensors.get("token_ids", torch.zeros((length,), dtype=torch.int64))
             canon_pos = tensors.get("canonical_positions", torch.arange(4, 4 + length, dtype=torch.long))
+            q_probe_raw = tensors.get("q_probe")
+            target_q_dtype = dtype if dtype is not None else (q_probe_raw.dtype if q_probe_raw is not None else torch.float16)
+            self.spill_loads += 1
             return CanonicalChunk(
                 chunk_id=chunk_id,
-                token_ids=tok_ids.to(target_dev),
+                token_ids=tok_ids.to(target_dev, dtype=torch.int64),
                 k_cache=None,
                 v_cache=None,
                 lse_local=lse_l1.to(target_dev, dtype=torch.float32) if lse_l1 is not None else None,
-                canonical_positions=canon_pos.to(target_dev),
+                canonical_positions=canon_pos.to(target_dev, dtype=torch.long),
                 length=length,
                 metadata=meta_out,
-                q_probe=tensors["q_probe"].to(target_dev) if "q_probe" in tensors else None,
+                q_probe=q_probe_raw.to(target_dev, dtype=target_q_dtype) if q_probe_raw is not None else None,
                 lse_layer1=lse_l1.to(target_dev, dtype=torch.float32) if lse_l1 is not None else None,
+                _device=target_dev,
+                _dtype=target_q_dtype,
             )
 
         target_dtype = dtype if dtype is not None else tensors["k_cache"].dtype
@@ -372,7 +405,7 @@ class DiskKVCache:
         return count
 
     def on_evict(self, block_manager, chunk_id: str) -> None:
-        """Lazily spills an evicted VRAM canonical chunk (quantized blocks + scales) to NVMe."""
+        """Lazily spills an evicted VRAM canonical chunk (quantized blocks + companion meta) to NVMe."""
         if self.has_chunk(chunk_id):
             return
         extracted = block_manager.extract_chunk_quantized_tensors(chunk_id)
@@ -380,6 +413,20 @@ class DiskKVCache:
             return
 
         length = block_manager.canonical_lengths.get(chunk_id, int(extracted["k_stored"].shape[2]))
+        spill_meta = (
+            block_manager.get_chunk_spill_meta(chunk_id)
+            if hasattr(block_manager, "get_chunk_spill_meta")
+            else None
+        )
+        user_meta: Dict[str, str] = {}
+        if isinstance(spill_meta, dict):
+            for key in ("token_ids", "canonical_positions", "lse_layer1", "q_probe"):
+                val = spill_meta.get(key)
+                if torch.is_tensor(val):
+                    extracted[key] = val.detach().cpu().contiguous()
+            if isinstance(spill_meta.get("user_metadata"), dict):
+                user_meta = {str(k): str(v) for k, v in spill_meta["user_metadata"].items()}
+
         chunk_path = self._get_chunk_path(chunk_id)
         now = time.time()
         meta_dict = {
@@ -390,6 +437,11 @@ class DiskKVCache:
             "created_at": str(now),
             "format": "quant_spill",
         }
+        if self.namespace:
+            meta_dict["namespace"] = self.namespace
+        for uk, uv in user_meta.items():
+            meta_dict.setdefault(uk, uv)
+
         if _HAS_SAFETENSORS:
             safetensors.torch.save_file(extracted, str(chunk_path), metadata=meta_dict)
         else:
@@ -405,6 +457,8 @@ class DiskKVCache:
             "size_bytes": size_bytes,
             "quantization": str(block_manager.quantization),
             "format": "quant_spill",
+            "has_companion_meta": spill_meta is not None,
+            "user_metadata": user_meta,
         }
         if self.remote_store is not None and self.remote_write_through and chunk_path.exists():
             try:
