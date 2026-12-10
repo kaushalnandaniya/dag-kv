@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [0.10.1] — End-User Launch Polish, Auto-BF16 / `Qwen4` Loader Fixes & Streamlined Docs
+
+### Fixed
+- **CLI (`dag_kv/cli.py`):** Accepted `lse_hybrid` alongside `submodular`/`greedy`/`adaptive` in `--bridge-strategy`, enabled `DiskKVCache(..., lazy_spill=True)` by default in `dag-kv serve`, and guarded `engine.block_manager` assignment when serving `HybridDeltaNetDAGKVEngine`.
+- **Hugging Face Wrapper & Auto-Engine (`dag_kv/models/auto_engine.py`, `dag_kv/integrations/huggingface.py`):** Auto-selected `torch.bfloat16` on Ampere/Hopper/Blackwell (`sm_80+`) GPUs (preventing FP16 overflow on 14B/32B models), added `Qwen4MoeForConditionalGeneration` + `trust_remote_code` auto-loading in `from_pretrained()`, filtered multi-GPU `ShardedDAGKVEngine` kwargs cleanly in `AutoDAGKVEngine.from_model()`, and aligned `DAGKVModelWrapper` defaults (`quantization="k8v4"`, `bridge_top_k=0.04`, `max_new_tokens=64`).
+- **Examples (`examples/01..03`):** Fixed CPU-safe `device_map=None`, auto-BF16 selection, and concise output formatting (fixing truncated answer in `02_ide_ast_delta.py`).
+
+### Changed
+- **Launch-Ready `README.md` & Synced Docs:** Streamlined `README.md` with Install + 3-line GPU-first Quickstart at the top and 2 clean headline benchmark tables, and synced `docs/index.md`, `docs/quickstart.md`, `docs/benchmarks.md`, `docs/deployment.md`, `docs/integrations.md`, `docs/launch_post.md`, `benchmarks/README.md`, and `ROADMAP.md` to `v0.10.1`.
+
+---
+
 ## [0.10.0] — Frontier `Qwen4-35B-A3B` Hybrid Gated-DeltaNet + QSA MoE Engine, Lazy LRU Auto-Spill & Conflict-Aware Temporal Override Resolution
 
 ### Added

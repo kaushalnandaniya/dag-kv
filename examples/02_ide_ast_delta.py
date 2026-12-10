@@ -38,10 +38,18 @@ def main():
     args = parser.parse_args()
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    dtype = torch.float16 if device.startswith("cuda") else torch.float32
+    dtype = (
+        torch.bfloat16
+        if device.startswith("cuda") and torch.cuda.is_bf16_supported() and torch.cuda.get_device_capability(0)[0] >= 8
+        else (torch.float16 if device.startswith("cuda") else torch.float32)
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype, device_map=device).eval()
+    dev_map = None if device == "cpu" else device
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype, device_map=dev_map)
+    if device == "cpu":
+        model = model.to("cpu")
+    model = model.eval()
     engine = AutoDAGKVEngine.from_model(model, tokenizer, device=device, dtype=dtype, quantization="k8v4")
 
     delta_cache = ASTDeltaCache(auto_invalidate_stale=True)
@@ -66,10 +74,11 @@ def main():
 
     _, answer = engine.generate(
         chunks_v2,
-        prompt_suffix="\nQuestion: What is the updated EU-DE tax rate in billing.py?\nAnswer:",
-        max_new_tokens=16,
+        prompt_suffix="\nQuestion: What is the updated EU-DE tax rate in billing.py? Answer concisely.\nAnswer:",
+        max_new_tokens=32,
     )
-    print(f"Model answer: {answer.strip()}")
+    clean_ans = answer.strip().splitlines()[0].strip() if answer.strip() else answer.strip()
+    print(f"Model answer: {clean_ans}")
 
 
 if __name__ == "__main__":

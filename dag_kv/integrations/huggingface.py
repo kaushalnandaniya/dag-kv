@@ -6,13 +6,14 @@ to transparently execute with Position-Decoupled Graph KV Caching across any har
 
 from typing import Dict, List, Optional, Tuple, Union
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer
+from transformers import PreTrainedModel, PreTrainedTokenizer
 
 from dag_kv.chunkers.ast_chunker import ASTDeltaCache, DeltaSyncStats
 from dag_kv.core.sink_canonicalizer import CanonicalChunk
 from dag_kv.devices.device_manager import get_device_manager
 from dag_kv.devices.shard_config import QuantizationMode, ShardConfig
 from dag_kv.models import AutoDAGKVEngine
+from dag_kv.models.auto_engine import _load_hf_model_and_tokenizer, _select_default_dtype
 
 
 class DAGKVModelWrapper:
@@ -26,12 +27,13 @@ class DAGKVModelWrapper:
         max_num_blocks: int = 2048,
         block_size: int = 16,
         quantization: str = "none",
-        bridge_top_k: float = 0.08,
+        bridge_top_k: float = 0.04,
         bridge_strategy: str = "submodular",
         pyramid_schedule: Optional[List[Tuple[int, float]]] = None,
         disk_store: Optional[object] = None,
         device: Optional[Union[str, torch.device]] = None,
         dtype: Optional[torch.dtype] = None,
+        enable_conflict_replay: bool = True,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -65,9 +67,12 @@ class DAGKVModelWrapper:
             model=model,
             tokenizer=tokenizer,
             shard_config=self.shard_config,
+            device=self.shard_config.device,
+            dtype=self.shard_config.dtype,
             bridge_strategy=bridge_strategy,
             pyramid_schedule=pyramid_schedule,
             disk_store=disk_store,
+            enable_conflict_replay=enable_conflict_replay,
         )
         self.ast_cache = ASTDeltaCache()
 
@@ -76,36 +81,31 @@ class DAGKVModelWrapper:
         cls,
         model_name_or_path: str,
         device: Optional[str] = None,
-        quantization: str = "none",
+        dtype: Optional[torch.dtype] = None,
+        quantization: str = "k8v4",
         max_num_blocks: int = 2048,
         block_size: int = 16,
-        bridge_top_k: float = 0.08,
+        bridge_top_k: float = 0.04,
         bridge_strategy: str = "submodular",
         disk_store: Optional[object] = None,
+        trust_remote_code: bool = False,
         **kwargs,
     ) -> "DAGKVModelWrapper":
-        """Instantiates model and tokenizer with automatic hardware routing."""
+        """Instantiates model and tokenizer with automatic GPU/BF16/FP16 hardware routing."""
         dev_mgr = get_device_manager()
         target_device = dev_mgr.primary_device if (device is None or device == "auto") else torch.device(device)
+        target_dtype = dtype or _select_default_dtype(target_device)
 
-        dtype = torch.float16 if target_device.type == "cuda" else torch.float32
-
-        tokenizer = AutoTokenizer.from_pretrained(model_name_or_path, **kwargs)
-        device_map = None if target_device.type == "cpu" else target_device
-
-        model = AutoModelForCausalLM.from_pretrained(
-            model_name_or_path,
-            dtype=dtype,
-            device_map=device_map,
-            **kwargs,
+        model, tokenizer = _load_hf_model_and_tokenizer(
+            model_name_or_path=model_name_or_path,
+            target_device=target_device,
+            target_dtype=target_dtype,
+            trust_remote_code=trust_remote_code,
         )
-        if target_device.type == "cpu":
-            model = model.to("cpu")
-        model.eval()
 
         shard_config = ShardConfig(
             device=target_device,
-            dtype=dtype,
+            dtype=target_dtype,
             block_size=block_size,
             max_num_blocks=max_num_blocks,
             quantization=QuantizationMode(quantization.lower()) if quantization != "none" else QuantizationMode.NONE,
@@ -118,6 +118,7 @@ class DAGKVModelWrapper:
             shard_config=shard_config,
             bridge_strategy=bridge_strategy,
             disk_store=disk_store,
+            **kwargs,
         )
 
     def prefill_chunk(
@@ -140,7 +141,7 @@ class DAGKVModelWrapper:
         self,
         chunks: List[CanonicalChunk],
         prompt_suffix: str = "",
-        max_new_tokens: int = 32,
+        max_new_tokens: int = 64,
         temperature: float = 0.0,
     ) -> str:
         """Assembles DAG KV cache, performs bridge repair, and generates completion."""

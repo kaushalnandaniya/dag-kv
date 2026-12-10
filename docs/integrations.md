@@ -1,5 +1,18 @@
 # Ecosystem Integrations
 
+## Frontier Hybrid Linear + Sparse Attention (`Qwen4-35B-A3B`)
+
+`AutoDAGKVEngine.from_model()` and `DAGKVModelWrapper` automatically route hybrid Gated-DeltaNet + QSA MoE models to `HybridDeltaNetDAGKVEngine`:
+
+```python
+from dag_kv import AutoDAGKVEngine
+
+engine = AutoDAGKVEngine.from_model(qwen4_model, qwen4_tokenizer, enable_conflict_replay=True)
+chunk_a = engine.prefill_canonical_chunk(file_a_text)
+chunk_b = engine.prefill_canonical_chunk(file_b_text)
+_, answer = engine.generate([chunk_b, chunk_a], prompt_suffix="\nQuestion: ...\nAnswer:")
+```
+
 ## Zero-Fork vLLM Plugin (`vllm.general_plugins`)
 
 Installing `dag-kv` automatically registers the `vllm.general_plugins` entry point (`dag_kv.integrations.vllm_plugin:register`). When vLLM boots and runs `vllm.plugins.load_general_plugins()`, `DAGKVvLLMConnector` / `DAGKVConnector` (subclassing `KVConnectorBase_V1` on vLLM `0.8+`/`0.34.0` with full 7-method lifecycle, RFC `#42082` `4D [B, KVH, BS, 2*D]` KV layout support, GPU canonical segment RoPE `R(-src)`/`R(+dst)` alignment, and `KVConnectorBase` on vLLM `0.6.x`) and `DAGKVvLLMAttentionBackend` (`vllm.v1.attention.backend.AttentionBackend`) are auto-registered and live GPU-verified on NVIDIA H200 (`vllm 0.34.0`: `6.08×–18.00×` live E2E TTFT speedup on `Qwen2.5-14B` `4K–16K` permuted multi-doc prompts):

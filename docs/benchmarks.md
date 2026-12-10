@@ -1,8 +1,32 @@
 # Multi-Generation Benchmarks
 
-Complete empirical evaluation of **DAG-KV `v0.9.0` & `v0.8.0`** across **Hopper (NVIDIA H200 NVL 141 GB, `sm_90`)**, **Blackwell (RTX PRO 6000 96 GB, `sm_120`)**, **2-Node 100GbE RoCE RDMA (`bnxt_re0`)**, and **Turing (Dual RTX 2080 Ti 11 GB, `sm_75`)**.
+Complete empirical evaluation of **DAG-KV `v0.10`, `v0.9.0` & `v0.8.0`** across **Hopper (NVIDIA H200 NVL 141 GB, `sm_90`)**, **Blackwell (RTX PRO 6000 96 GB, `sm_120`)**, **2-Node 100GbE RoCE RDMA (`bnxt_re0`)**, and **Turing (Dual RTX 2080 Ti 11 GB, `sm_75`)**.
 
 All raw JSON artifacts and reproducible scripts live in [`benchmarks/`](https://github.com/kaushalnandaniya/dag-kv/tree/main/benchmarks) (see [`benchmarks/README.md`](https://github.com/kaushalnandaniya/dag-kv/blob/main/benchmarks/README.md)).
+
+---
+
+## `v0.10` Frontier `Qwen/Qwen4-35B-A3B-FP8` & Brutal Multimodal H200 Stress Suite
+
+Evaluated on a single **NVIDIA H200 NVL (141 GB)** on a 30-item realistic multimodal workspace: 20 real repo files + 2 service modules + 5 live noisy Whisper GPU ASR voice memos containing contradictory overrides + K8s OOM tracebacks + Slack logs (`~9.3K–9.6K` tokens; [`bench_qwen4_35b_a3b_h200.py`](https://github.com/kaushalnandaniya/dag-kv/blob/main/benchmarks/bench_qwen4_35b_a3b_h200.py) & [`bench_brutal_realworld_multimodal.py`](https://github.com/kaushalnandaniya/dag-kv/blob/main/benchmarks/bench_brutal_realworld_multimodal.py)).
+
+### A. `Qwen/Qwen4-35B-A3B-FP8` (30 Gated-DeltaNet + 10 QSA + 20B PLE, `89.02 GB` Peak VRAM)
+
+| Trial / Order (`NVIDIA H200 NVL`) | Tokens | Dense Baseline (TTFT / E2E / Score) | DAG-KV Pure Assoc (`0%` replay) | **DAG-KV Assoc + Selective Replay** |
+|---|---:|---|---|---|
+| **Order 1 (Interleaved)** | `9,626` | `1,447.2 ms` / `2,787.0 ms` (`6/6`) | `110.8 ms` (`13.06×`), `6/6` | **`341.8 ms` (`4.23×`) / `1,683.5 ms` (`1.66×` E2E), `6/6`** (`248` tok = `2.6%`) |
+| **Order 2 (Voice First)** | `9,626` | — | `111.7 ms`, `2/6` | **`315.1 ms` / `1,746.7 ms`, `6/6`** (`248` tok = `2.6%`) |
+| **Order 3 (Mid Swap)** | `9,626` | — | `111.1 ms`, `0/6` | **`312.0 ms` / `1,741.9 ms`, `6/6`** (`248` tok = `2.6%`) |
+| **Order 4 (Subset + Noise)** | `4,098` | `627.9 ms` / `1,961.1 ms` (`6/6`) | `88.5 ms` (`7.09×`), `6/6` | **`282.9 ms` (`2.22×`) / `1,701.4 ms`, `6/6`** (`248` tok = `6.0%`) |
+| **Trial 2 (Live AST Edits + Voice #5)** | `9,383` | `1,420.6 ms` / `2,366.7 ms` (`4/4`, 0 leaks) | **`105.4 ms` (`13.48×`) / `1,055.1 ms`, `4/4`** | **`108.2 ms` (`13.13×`) / `1,057.3 ms` (`2.24×` E2E), `4/4`** (`0` tok replayed) |
+
+### B. Cross-Model Comparison on the Same H200 Multimodal Suite
+
+| Model (`NVIDIA H200 NVL`) | Trial 1 Chaos (`4` Orders) | Order-1 TTFT vs. Dense | Trial 2 (AST Edit + Voice #5) | Trial 2 TTFT vs. Dense |
+|---|---:|---:|---:|---:|
+| **`Qwen/Qwen4-35B-A3B-FP8`** (Assoc + Selective Replay) | **`24/24 (100%)`** | **`341.8` vs `1,447.2 ms` (`4.23×`)** | **`4/4` (`0` stale)** | **`108.2` vs `1,420.6 ms` (`13.13×`)** |
+| **`Qwen/Qwen2.5-32B-Instruct`** (`K8V4` + Conflict Bridge) | `20/24 (83.3%)` | **`480.6` vs `2,227.7 ms` (`4.64×`)** | **`4/4` (`0` stale)** | **`298.2` vs `2,099.7 ms` (`7.04×`)** |
+| **`Qwen/Qwen2.5-14B-Instruct`** (`K8V4` + Conflict Bridge) | `16/24 (66.7%)` | **`333.9` vs `1,373.9 ms` (`4.11×`)** | `3/4` (`0` stale) | **`233.7` vs `1,287.3 ms` (`5.51×`)** |
 
 ---
 
