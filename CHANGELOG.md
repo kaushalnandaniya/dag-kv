@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [0.10.0] — Frontier `Qwen4-35B-A3B` Hybrid Gated-DeltaNet + QSA MoE Engine, Lazy LRU Auto-Spill & Conflict-Aware Temporal Override Resolution
+
+### Added
+- **Hybrid Gated-DeltaNet + Full/QSA Attention Engine (`dag_kv/models/hybrid_deltanet_engine.py`, `tests/test_hybrid_deltanet.py`):**
+  - Added `HybridDeltaNetDAGKVEngine`, `HybridCanonicalChunk`, `compute_gated_deltanet_chunk_operator`, and `apply_partial_rope_delta`, auto-dispatched via `AutoDAGKVEngine.from_model()` for `Qwen4-35B-A3B` / `Qwen3.5` hybrid linear-attention + sparse-attention MoE models.
+  - Extracts exact per-chunk WY/UT associative affine operators `(M_c, Delta_c)` (`S_{after} = M_c @ S_{prior} + Delta_c`) across all 30 Gated-DeltaNet layers, applies exact Partial Adjoint RoPE (`rotary_dim=64` of `256`) + bit-exact QSA indexer group/tail re-compression across all 10 full-attention layers, restores 1-indexed PLE n-gram/short-conv states (`state_idx=1, 2`), and supports Selective Conflict Replay (`enable_conflict_replay=True`).
+  - Live-verified on **`Qwen/Qwen4-35B-A3B-FP8`** on a single **NVIDIA H200 NVL (141 GB)** (`89.02 GB` peak VRAM, `benchmarks/bench_qwen4_35b_a3b_h200.py`, `benchmarks/h200_qwen4_35b_a3b_results.json`): achieves **`24/24 (100%)`** across all 4 brutal multimodal chaos orders (`9,626` tokens, `248` replayed conflict tokens = `2.6%`, **`4.23×`** TTFT / **`1.66×`** E2E vs Dense; **`13.06×`** pure-associative TTFT) and **`4/4 (100%, 0 stale leaks)`** on Trial 2 live AST edits + Whisper voice patch #5 (**`13.13×`** TTFT / **`2.24×`** E2E, `0` replayed tokens).
+- **Gap 1 — Lazy Auto-Spill on LRU Eviction & Lossless Protected Reload (`disk_cache.py`, `block_manager.py`, `sink_canonicalizer.py`, `base_engine.py`):**
+  - Added `DiskKVCache(lazy_spill=True)`, `BlockManager.evict_lru_chunk()` callback spilling evicted canonical `K8V4`/`FP8`/`INT4` chunks transparently to NVMe only on eviction (eliminating eager hot-prefill disk write overhead), and `protected_chunks` pinning during cold NVMe reload to prevent cascading self-eviction under tight VRAM (`0` block leaks, `100%` EM).
+- **Gap 2 — Conflict-Aware Temporal Override Resolution & Smooth Structural Floor (`lse_probe.py`, `base_engine.py`, `sharded_engine.py`, `vllm_plugin.py`):**
+  - Added domain-agnostic `detect_conflicting_override_chunks`, length-scaled smooth structural bridge floor, and pyramid protection across `DAGKVEngine`, `ShardedDAGKVEngine`, and `DAGKVvLLMConnector`, plus an exact-math SDPA fallback in `vllm_plugin.py` when CUDA 13 cuDNN SDP sublibraries mismatch.
+- **Brutal Real-World Multimodal Stress Suite (`benchmarks/bench_brutal_realworld_multimodal.py`, `benchmarks/h200_brutal_realworld_results.json`, `benchmarks/brutal_realworld_results.json`):**
+  - Evaluates 20 real repo files + 2 service modules + 5 live noisy Edge-TTS → Whisper GPU ASR voice memos + K8s/Slack/YAML across chaos permutations, surgical AST edits, and tight-VRAM LRU eviction thrash on H200 (`Qwen2.5-32B`, `Qwen2.5-14B`, `vLLM 0.34.0`) and Dual RTX 2080 Ti.
+
+---
+
 ## [0.9.0] — Selective CoW Bridge Repair in Zero-Fork `vLLM`, `256K` Context Parallelism & Zero-Fork `SGLang` Radix/HiCache Adapter
 
 ### Added

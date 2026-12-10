@@ -8,6 +8,7 @@ from .base_engine import DAGKVEngine
 from .deepseek_engine import DeepSeekDAGKVEngine
 from .deepseek_mla_engine import DeepSeekMLADAGKVEngine
 from .gemma_engine import Gemma2DAGKVEngine
+from .hybrid_deltanet_engine import HybridDeltaNetDAGKVEngine
 from .llama_engine import LlamaDAGKVEngine
 from .mistral_engine import MistralDAGKVEngine
 from .qwen2_dag_patch import Qwen2DAGKVEngine
@@ -24,25 +25,31 @@ class AutoDAGKVEngine:
         model: PreTrainedModel,
         tokenizer: PreTrainedTokenizer,
         **kwargs,
-    ) -> Union[DAGKVEngine, ShardedDAGKVEngine]:
+    ) -> Union[DAGKVEngine, ShardedDAGKVEngine, HybridDeltaNetDAGKVEngine]:
         """Inspects model configuration and device layout and instantiates the matching engine."""
-        # Detect multi-GPU pipeline-sharded models automatically
-        try:
-            layer_devs = {next(l.parameters()).device for l in model.model.layers}
-            if len(layer_devs) > 1:
-                return ShardedDAGKVEngine(model=model, tokenizer=tokenizer, **kwargs)
-        except Exception:
-            pass
-
         model_type = getattr(model.config, "model_type", "").lower()
         class_name = model.__class__.__name__.lower()
 
-        if "gemma" in model_type or "gemma" in class_name:
-            return Gemma2DAGKVEngine(model=model, tokenizer=tokenizer, **kwargs)
-        elif "qwen3" in model_type or "qwen3" in class_name:
-            return Qwen3DAGKVEngine(model=model, tokenizer=tokenizer, **kwargs)
-        elif "deepseek" in model_type or "deepseek" in class_name:
-            # Automatically route true Multi-Head Latent Attention (MLA) models to DeepSeekMLADAGKVEngine
+        # Check Hybrid Linear-Attention (Gated DeltaNet) + Full/QSA Attention models (Qwen4-35B-A3B, Qwen3.5/3.6)
+        text_cfg = getattr(model.config, "text_config", model.config)
+        text_model_type = getattr(text_cfg, "model_type", "").lower()
+        layer_types = getattr(text_cfg, "layer_types", None) or []
+        is_hybrid_linear = (
+            any(lt == "linear_attention" for lt in layer_types)
+            or model_type in ("qwen4_moe", "qwen4_moe_text", "qwen3_5_moe", "qwen3_5", "qwen4_exp")
+            or text_model_type in ("qwen4_moe_text", "qwen3_5_moe_text", "qwen3_5_text", "qwen4_exp")
+            or "qwen4" in class_name
+        )
+        if is_hybrid_linear:
+            hyb_kwargs = {
+                k: v
+                for k, v in kwargs.items()
+                if k in ("device", "dtype", "store_state_on_cpu", "enable_conflict_replay", "conflict_max_replay_tokens")
+            }
+            return HybridDeltaNetDAGKVEngine(model=model, tokenizer=tokenizer, **hyb_kwargs)
+
+        # Check DeepSeek MLA before parameter normalization (DeepSeekMLADAGKVEngine uses `max_blocks`)
+        if "deepseek" in model_type or "deepseek" in class_name:
             kv_lora_rank = int(getattr(model.config, "kv_lora_rank", 0) or 0)
             has_mla_proj = (
                 kv_lora_rank > 0
@@ -56,13 +63,32 @@ class AutoDAGKVEngine:
                 if "max_num_blocks" in kwargs and "max_blocks" not in mla_kwargs:
                     mla_kwargs["max_blocks"] = kwargs["max_num_blocks"]
                 return DeepSeekMLADAGKVEngine(model=model, tokenizer=tokenizer, **mla_kwargs)
-            return DeepSeekDAGKVEngine(model=model, tokenizer=tokenizer, **kwargs)
+
+        # Normalize `max_blocks` alias -> `max_num_blocks` for all standard/sharded DAGKVEngines
+        eng_kwargs = dict(kwargs)
+        if "max_blocks" in eng_kwargs and "max_num_blocks" not in eng_kwargs:
+            eng_kwargs["max_num_blocks"] = eng_kwargs.pop("max_blocks")
+
+        # Detect multi-GPU pipeline-sharded models automatically
+        try:
+            layer_devs = {next(l.parameters()).device for l in model.model.layers}
+            if len(layer_devs) > 1:
+                return ShardedDAGKVEngine(model=model, tokenizer=tokenizer, **eng_kwargs)
+        except Exception:
+            pass
+
+        if "gemma" in model_type or "gemma" in class_name:
+            return Gemma2DAGKVEngine(model=model, tokenizer=tokenizer, **eng_kwargs)
+        elif "qwen3" in model_type or "qwen3" in class_name:
+            return Qwen3DAGKVEngine(model=model, tokenizer=tokenizer, **eng_kwargs)
+        elif "deepseek" in model_type or "deepseek" in class_name:
+            return DeepSeekDAGKVEngine(model=model, tokenizer=tokenizer, **eng_kwargs)
         elif "llama" in model_type or "llama" in class_name:
-            return LlamaDAGKVEngine(model=model, tokenizer=tokenizer, **kwargs)
+            return LlamaDAGKVEngine(model=model, tokenizer=tokenizer, **eng_kwargs)
         elif "mistral" in model_type or "mistral" in class_name or "mixtral" in model_type:
-            return MistralDAGKVEngine(model=model, tokenizer=tokenizer, **kwargs)
+            return MistralDAGKVEngine(model=model, tokenizer=tokenizer, **eng_kwargs)
         else:
-            return Qwen2DAGKVEngine(model=model, tokenizer=tokenizer, **kwargs)
+            return Qwen2DAGKVEngine(model=model, tokenizer=tokenizer, **eng_kwargs)
 
     @classmethod
     def from_pretrained(

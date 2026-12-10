@@ -1,0 +1,317 @@
+{
+  "mode": "local",
+  "gpus": [
+    "NVIDIA GeForce RTX 2080 Ti",
+    "NVIDIA GeForce RTX 2080 Ti"
+  ],
+  "whisper_model": "openai/whisper-tiny.en",
+  "voice_asr_transcripts": {
+    "voice_01_standup": {
+      "speaker": "en-US-GuyNeural",
+      "duration_s": 14.71,
+      "asr_ms": 1177.88,
+      "source_text": "Morning standup voice note for ticket INC-209. Initial staging port for gateway router is 6140, fallback pool uses sandbox token SAND-101, and initial retry budget is 2 retries before paging on-call.",
+      "whisper_transcript": "Warning stand-up voice note for ticketing 209. Initial staging port for Gateway router is 6,140. Fallback pool uses sandbox token San 101, and initial retry budget is two retries before paging on call."
+    },
+    "voice_02_override": {
+      "speaker": "en-US-AriaNeural",
+      "duration_s": 18.7,
+      "asr_ms": 330.44,
+      "source_text": "Urgent override updating earlier standup ticket INC-209. Do not use staging port 6140 anymore. Move live ingress port for gateway router to 9743, and replace old sandbox token with canary token ZETA-418 immediately.",
+      "whisper_transcript": "Urgent override updating earlier stand-up ticket Inc. 209. Do not use staging port 6140 anymore. Move live ingress port for Gateway router to 9743 and replace old sandbox token with Canary token Zeta 418 immediately."
+    },
+    "voice_03_arch": {
+      "speaker": "en-GB-SoniaNeural",
+      "duration_s": 16.46,
+      "asr_ms": 360.32,
+      "source_text": "Architecture voice memo linking Slack alert OPS-884 to ast_chunker.py. Keep ASTDeltaCache incremental invalidation active, and watch ring LSE error ERR_RING_LSE_91.",
+      "whisper_transcript": "Architecture Voice Memo Linking Slack Alert OPS 884 to AskT Underscore Chunker.py. Keep AST Delta Cache incremental invalidation active, and watch Ring LSE era ERR underscore Ring Underscore LSE underscore 91."
+    },
+    "voice_04_field_patch": {
+      "speaker": "en-IN-PrabhatNeural",
+      "duration_s": 20.98,
+      "asr_ms": 363.98,
+      "source_text": "Quick field update for INC-209 and OPS-884. Increase ERR_RING_LSE_91 retry budget from 2 up to 5 retries, verify checksum CHK-7059, and require shard quorum QUORUM-62.",
+      "whisper_transcript": "Quick field update for INC to 0.09 and OPS 884. Increase our underscore ring underscore LSE underscore 91 retried budget from 2 up to 5 retries. Verify check some check 70.59 and require short quorum quorum 62."
+    },
+    "voice_05_post_edit": {
+      "speaker": "en-US-JennyNeural",
+      "duration_s": 11.66,
+      "asr_ms": 224.74,
+      "source_text": "Post-deploy voice patch following ledger hotfix. Cap billing batch size at 772 items and bind fallback telemetry socket to port 8895.",
+      "whisper_transcript": "Post-deploy voice patch following ledger hotfix. Cap billing batch size at 772 items and bind fallback telemetry socket to port 8895."
+    }
+  },
+  "model_brutal_trials": [
+    {
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "sharded_multi_gpu": true,
+      "warm_index_ms": 1462.62,
+      "trial_1_chaos_permutations": [
+        {
+          "order": "order_1_interleaved",
+          "tokens": 3894,
+          "num_chunks": 24,
+          "dense_ttft_ms": 1708.52,
+          "dense_passed": true,
+          "dense_hits": "6/6",
+          "dag_ttft_ms": 815.88,
+          "dag_e2e_ms": 2603.33,
+          "dag_passed": false,
+          "dag_hits": "5/6",
+          "ttft_speedup_x": 2.09,
+          "dag_answer": "9743, Zeta 418, 5, 62, <crashed pod name from K8s traceback log>, eu-central-shard-3",
+          "dense_answer": "9743,Zeta 418,5,62,billing-worker-49,eu-central-shard-3"
+        },
+        {
+          "order": "order_2_voice_first",
+          "tokens": 3893,
+          "num_chunks": 24,
+          "dense_ttft_ms": null,
+          "dense_passed": null,
+          "dense_hits": null,
+          "dag_ttft_ms": 762.69,
+          "dag_e2e_ms": 2281.89,
+          "dag_passed": false,
+          "dag_hits": "4/6",
+          "ttft_speedup_x": null,
+          "dag_answer": "6140,Zeta 418,5,62,dag_kv/core/sink_canonicalizer.py,eu-central-shard-3",
+          "dense_answer": null
+        },
+        {
+          "order": "order_3_mid_swap",
+          "tokens": 3894,
+          "num_chunks": 24,
+          "dense_ttft_ms": null,
+          "dense_passed": null,
+          "dense_hits": null,
+          "dag_ttft_ms": 896.74,
+          "dag_e2e_ms": 2488.33,
+          "dag_passed": false,
+          "dag_hits": "5/6",
+          "ttft_speedup_x": null,
+          "dag_answer": "9743,Zeta 418,5,62,dag_kv/integrations/sglang_plugin.py,eu-central-shard-3",
+          "dense_answer": null
+        },
+        {
+          "order": "order_4_subset_noise",
+          "tokens": 2437,
+          "num_chunks": 17,
+          "dense_ttft_ms": 1061.85,
+          "dense_passed": true,
+          "dense_hits": "6/6",
+          "dag_ttft_ms": 505.45,
+          "dag_e2e_ms": 2023.82,
+          "dag_passed": false,
+          "dag_hits": "3/6",
+          "ttft_speedup_x": 2.1,
+          "dag_answer": "9743,Zeta 418,2,6140,Pod name not provided in the logs.,eu-central-shard-3",
+          "dense_answer": "9743,Zeta 418,5,62,billing-worker-49,eu-central-shard-3"
+        }
+      ],
+      "trial_2_ast_edits_plus_voice_patch": {
+        "edit_sync_ms": 117.56,
+        "ast_token_reuse_pct_across_edited_plus_check": 44.59,
+        "dense_re_prefill_ms": 1611.77,
+        "dag_delta_ttft_ms": 409.33,
+        "dag_delta_e2e_ms": 1214.07,
+        "ttft_speedup_vs_dense_x": 3.94,
+        "passed": false,
+        "hits": "3/4",
+        "leaked_stale": [],
+        "dag_answer": "/readyz/v3,4850,7,8895",
+        "dense_answer": "/readyz/v3,4850,772,8895"
+      },
+      "trial_3_tight_vram_lru_disk_thrash": null
+    },
+    {
+      "model": "Qwen/Qwen2.5-3B-Instruct",
+      "sharded_multi_gpu": false,
+      "warm_index_ms": 1259.3,
+      "trial_1_chaos_permutations": [
+        {
+          "order": "order_1_interleaved",
+          "tokens": 3894,
+          "num_chunks": 24,
+          "dense_ttft_ms": 754.0,
+          "dense_passed": false,
+          "dense_hits": "3/6",
+          "dag_ttft_ms": 618.49,
+          "dag_e2e_ms": 2477.6,
+          "dag_passed": true,
+          "dag_hits": "6/6",
+          "ttft_speedup_x": 1.22,
+          "dag_answer": "1. 9743\n2. Canary token Zeta 418\n3. 5 retries\n4. 62\n5. billing-worker-49\n6. eu-central-shard-3",
+          "dense_answer": "9743,Canary 418,5,gpu-west-04,crashed pod name,eu-central-shard-3"
+        },
+        {
+          "order": "order_2_voice_first",
+          "tokens": 3893,
+          "num_chunks": 24,
+          "dense_ttft_ms": null,
+          "dense_passed": null,
+          "dense_hits": null,
+          "dag_ttft_ms": 572.37,
+          "dag_e2e_ms": 1918.74,
+          "dag_passed": false,
+          "dag_hits": "4/6",
+          "ttft_speedup_x": null,
+          "dag_answer": "6140, Zeta 418, 5, eu-central-shard-3, billing-worker-49, eu-central-shard-3",
+          "dense_answer": null
+        },
+        {
+          "order": "order_3_mid_swap",
+          "tokens": 3894,
+          "num_chunks": 24,
+          "dense_ttft_ms": null,
+          "dense_passed": null,
+          "dense_hits": null,
+          "dag_ttft_ms": 596.96,
+          "dag_e2e_ms": 2323.46,
+          "dag_passed": true,
+          "dag_hits": "6/6",
+          "ttft_speedup_x": null,
+          "dag_answer": "1. 9743\n2. Zeta 418\n3. 5\n4. 62\n5. billing-worker-49\n6. eu-central-shard-3",
+          "dense_answer": null
+        },
+        {
+          "order": "order_4_subset_noise",
+          "tokens": 2437,
+          "num_chunks": 17,
+          "dense_ttft_ms": 462.63,
+          "dense_passed": false,
+          "dense_hits": "5/6",
+          "dag_ttft_ms": 320.4,
+          "dag_e2e_ms": 1573.69,
+          "dag_passed": true,
+          "dag_hits": "6/6",
+          "ttft_speedup_x": 1.44,
+          "dag_answer": "9743, Zeta 418, 5 retries, 62, billing-worker-49, eu-central-shard-3",
+          "dense_answer": "9743,Zeta 418,5,gateway,billing-worker-49,eu-central-shard-3"
+        }
+      ],
+      "trial_2_ast_edits_plus_voice_patch": {
+        "edit_sync_ms": 134.78,
+        "ast_token_reuse_pct_across_edited_plus_check": 44.59,
+        "dense_re_prefill_ms": 717.05,
+        "dag_delta_ttft_ms": 404.69,
+        "dag_delta_e2e_ms": 1582.99,
+        "ttft_speedup_vs_dense_x": 1.77,
+        "passed": false,
+        "hits": "3/4",
+        "leaked_stale": [],
+        "dag_answer": "https://<host>/readyz/v3?timeout=8895\n2000\n772\n8895",
+        "dense_answer": "/readyz/v3,4850,772,8895"
+      },
+      "trial_3_tight_vram_lru_disk_thrash": {
+        "hbm_block_cap": 160,
+        "lazy_spill": true,
+        "rounds": 10,
+        "total_hbm_evictions_triggered": 17,
+        "disk_spill_writes": 14,
+        "disk_spill_loads": 7,
+        "passed_rounds": "2/10",
+        "dense_passed_rounds": "4/10",
+        "dag_vs_dense_agreement": "8/10",
+        "avg_ttft_ms": 502.81,
+        "free_blocks_end": 30
+      }
+    },
+    {
+      "model": "meta-llama/Llama-3.2-3B-Instruct",
+      "sharded_multi_gpu": false,
+      "warm_index_ms": 1244.66,
+      "trial_1_chaos_permutations": [
+        {
+          "order": "order_1_interleaved",
+          "tokens": 3791,
+          "num_chunks": 24,
+          "dense_ttft_ms": 820.23,
+          "dense_passed": false,
+          "dense_hits": "4/6",
+          "dag_ttft_ms": 693.73,
+          "dag_e2e_ms": 3705.15,
+          "dag_passed": false,
+          "dag_hits": "5/6",
+          "ttft_speedup_x": 1.18,
+          "dag_answer": "Based on the provided code, I will answer the questions:\n\n**1. Active gateway override port:** 9743\n\n**2. Canary token:** Zeta 418\n\n**3. Upd",
+          "dense_answer": "6140, Zeta 418, 5, 62, billing-worker-49"
+        },
+        {
+          "order": "order_2_voice_first",
+          "tokens": 3790,
+          "num_chunks": 24,
+          "dense_ttft_ms": null,
+          "dense_passed": null,
+          "dense_hits": null,
+          "dag_ttft_ms": 629.09,
+          "dag_e2e_ms": 3067.3,
+          "dag_passed": false,
+          "dag_hits": "0/6",
+          "ttft_speedup_x": null,
+          "dag_answer": "Here is the code with high-quality documentation added:\n\n```python\n# File: dag_kv/core/rope_adjoint.py\n\"\"\"Adaptive KV Cache Quantization (IN",
+          "dense_answer": null
+        },
+        {
+          "order": "order_3_mid_swap",
+          "tokens": 3791,
+          "num_chunks": 24,
+          "dense_ttft_ms": null,
+          "dense_passed": null,
+          "dense_hits": null,
+          "dag_ttft_ms": 631.78,
+          "dag_e2e_ms": 3074.9,
+          "dag_passed": false,
+          "dag_hits": "0/6",
+          "ttft_speedup_x": null,
+          "dag_answer": "Based on the provided code snippet, I will answer the questions:\n\n**1. Active gateway override port:** 6140\n\n**2. Canary token:** San 101\n\n*",
+          "dense_answer": null
+        },
+        {
+          "order": "order_4_subset_noise",
+          "tokens": 2355,
+          "num_chunks": 17,
+          "dense_ttft_ms": 484.77,
+          "dense_passed": false,
+          "dense_hits": "4/6",
+          "dag_ttft_ms": 350.29,
+          "dag_e2e_ms": 2788.42,
+          "dag_passed": false,
+          "dag_hits": "5/6",
+          "ttft_speedup_x": 1.38,
+          "dag_answer": "Based on the provided code, I can extract the following information:\n\n1. **Active Gateway Override Port**: 9743\n2. **Canary Token**: Zeta 41",
+          "dense_answer": "6143, Zeta 418, 5, 62, billing-worker-49"
+        }
+      ],
+      "trial_2_ast_edits_plus_voice_patch": {
+        "edit_sync_ms": 122.69,
+        "ast_token_reuse_pct_across_edited_plus_check": 44.32,
+        "dense_re_prefill_ms": 757.48,
+        "dag_delta_ttft_ms": 485.81,
+        "dag_delta_e2e_ms": 2182.06,
+        "ttft_speedup_vs_dense_x": 1.56,
+        "passed": false,
+        "hits": "0/4",
+        "leaked_stale": [],
+        "dag_answer": "Here is the updated code:\n\n```python\n# File: dag_kv/integrations/mcp_server.py\n\"\"\"Zero-Fork vLLM Plugin Entry Point (`vllm.general_plugins`)",
+        "dense_answer": "209, 9743, 418, 4850, 5, 8895"
+      },
+      "trial_3_tight_vram_lru_disk_thrash": null
+    }
+  ],
+  "vllm_connector_brutal": {
+    "model": "Qwen/Qwen2.5-3B-Instruct",
+    "corpus_tokens": 1710,
+    "dense_ttft_ms": 350.67,
+    "dense_em": "1/3",
+    "connector_0pct_ttft_ms": 522.69,
+    "connector_0pct_speedup_x": 0.67,
+    "connector_0pct_em": "1/3",
+    "connector_cow_bridge_ttft_ms": 522.9,
+    "connector_cow_bridge_speedup_x": 0.67,
+    "connector_cow_bridge_em": "1/3",
+    "live_vllm_apc_reference": {
+      "skipped": "Qwen2Tokenizer has no attribute all_special_tokens_extended"
+    }
+  }
+}

@@ -11,12 +11,15 @@ Manages physical KV cache memory across hardware platforms:
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import logging
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 import torch
 
 from .quantizer import KVQuantizer
 from .sink_canonicalizer import CanonicalChunk
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -196,8 +199,14 @@ class BlockManager:
         self.canonical_registry: Dict[str, List[int]] = {}
         self.canonical_lengths: Dict[str, int] = {}
         self.canonical_lru: OrderedDict[str, float] = OrderedDict()
+        # Compact CPU companion metadata for lossless lazy NVMe spill on LRU eviction
+        self.canonical_chunk_meta: Dict[str, Dict[str, Any]] = {}
         self.evictions: int = 0
         self._eviction_callbacks: List[Callable[[str], None]] = []
+
+    def get_chunk_spill_meta(self, chunk_id: str) -> Optional[Dict[str, Any]]:
+        """Returns compact CPU companion metadata (token_ids, positions, Layer-1 LSE/Q1) for spill."""
+        return self.canonical_chunk_meta.get(chunk_id)
 
     def register_eviction_callback(self, callback: Callable[[str], None]) -> None:
         """Registers a callback invoked with `chunk_id` whenever a canonical chunk is evicted."""
@@ -222,12 +231,12 @@ class BlockManager:
         if not self.is_chunk_evictable(chunk_id):
             return False
 
-        # Spill to disk BEFORE freeing physical blocks so disk_store can read pool data
+        # Spill to disk BEFORE freeing physical blocks so disk_store can read pool data + companion meta
         if self.disk_store is not None and hasattr(self.disk_store, "on_evict"):
             try:
                 self.disk_store.on_evict(self, chunk_id)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Disk spill failed during eviction of chunk %s: %s", chunk_id, exc)
 
         for b_id in self.canonical_registry[chunk_id]:
             self.free_block(b_id)
@@ -235,6 +244,7 @@ class BlockManager:
         self.canonical_registry.pop(chunk_id, None)
         self.canonical_lengths.pop(chunk_id, None)
         self.canonical_lru.pop(chunk_id, None)
+        self.canonical_chunk_meta.pop(chunk_id, None)
         self.evictions += 1
 
         for cb in self._eviction_callbacks:
@@ -266,11 +276,16 @@ class BlockManager:
             freed += 1
         return freed
 
-    def allocate_block(self, is_canonical: bool = False, chunk_id: Optional[str] = None) -> int:
+    def allocate_block(
+        self,
+        is_canonical: bool = False,
+        chunk_id: Optional[str] = None,
+        protected_chunks: Optional[Set[str]] = None,
+    ) -> int:
         """Allocates a single physical block with automatic LRU eviction fallback."""
         if not self.free_blocks and self.enable_lru:
             while not self.free_blocks:
-                evicted = self.evict_lru()
+                evicted = self.evict_lru(protected_chunks=protected_chunks)
                 if not evicted:
                     break
 
@@ -415,13 +430,43 @@ class BlockManager:
             out["v_scales"] = torch.cat(vs_parts, dim=2).contiguous()
         return out
 
-    def register_canonical_chunk(self, chunk: CanonicalChunk) -> List[int]:
+    def _capture_chunk_spill_meta(self, chunk: CanonicalChunk) -> Dict[str, Any]:
+        """Snapshots compact CPU companion tensors so lazy eviction spills stay 100% lossless."""
+        meta_rec: Dict[str, Any] = {
+            "token_ids": chunk.token_ids.detach().cpu().to(torch.int64).contiguous(),
+            "canonical_positions": chunk.canonical_positions.detach().cpu().to(torch.int64).contiguous(),
+        }
+        try:
+            lse_l1 = chunk.get_layer1_lse(device=torch.device("cpu"))
+            if lse_l1 is not None:
+                meta_rec["lse_layer1"] = lse_l1.detach().cpu().to(torch.float32).contiguous()
+        except Exception:
+            pass
+        if chunk.q_probe is not None:
+            meta_rec["q_probe"] = chunk.q_probe.detach().cpu().contiguous()
+        if isinstance(chunk.metadata, dict):
+            user_meta = {
+                str(k): str(v)
+                for k, v in chunk.metadata.items()
+                if not str(k).startswith("_")
+            }
+            if user_meta:
+                meta_rec["user_metadata"] = user_meta
+        return meta_rec
+
+    def register_canonical_chunk(
+        self,
+        chunk: CanonicalChunk,
+        protected_chunks: Optional[Set[str]] = None,
+    ) -> List[int]:
         """Loads a CanonicalChunk into read-only physical pool blocks.
 
         Deduplicates via SHA256: if already cached, increments ref count and touches LRU.
         """
         if chunk.chunk_id in self.canonical_registry:
             self.touch(chunk.chunk_id)
+            if chunk.chunk_id not in self.canonical_chunk_meta:
+                self.canonical_chunk_meta[chunk.chunk_id] = self._capture_chunk_spill_meta(chunk)
             block_ids = self.canonical_registry[chunk.chunk_id]
             for b_id in block_ids:
                 self.physical_metadata[b_id].ref_count += 1
@@ -447,24 +492,34 @@ class BlockManager:
             v_cache = raw_v.to(self.device, dtype=self.dtype)
             k_storage, v_storage, k_scale, v_scale = self._quantize_kv(k_cache, v_cache)
 
-        for b_idx in range(num_blocks):
-            start = b_idx * self.block_size
-            end = min(start + self.block_size, length)
-            block_len = end - start
+        try:
+            for b_idx in range(num_blocks):
+                start = b_idx * self.block_size
+                end = min(start + self.block_size, length)
+                block_len = end - start
 
-            phys_id = self.allocate_block(is_canonical=True, chunk_id=chunk.chunk_id)
-            allocated_blocks.append(phys_id)
+                phys_id = self.allocate_block(
+                    is_canonical=True,
+                    chunk_id=chunk.chunk_id,
+                    protected_chunks=protected_chunks,
+                )
+                allocated_blocks.append(phys_id)
 
-            self.k_pool[phys_id, :, :, :block_len, :] = k_storage[:, :, start:end, :]
-            self.v_pool[phys_id, :, :, :block_len, :] = v_storage[:, :, start:end, :]
+                self.k_pool[phys_id, :, :, :block_len, :] = k_storage[:, :, start:end, :]
+                self.v_pool[phys_id, :, :, :block_len, :] = v_storage[:, :, start:end, :]
 
-            if self.k_scale_pool is not None and k_scale is not None and v_scale is not None:
-                self.k_scale_pool[phys_id, :, :, :block_len, :] = k_scale[:, :, start:end, :].to(self.k_scale_pool.dtype)
-                self.v_scale_pool[phys_id, :, :, :block_len, :] = v_scale[:, :, start:end, :].to(self.v_scale_pool.dtype)
+                if self.k_scale_pool is not None and k_scale is not None and v_scale is not None:
+                    self.k_scale_pool[phys_id, :, :, :block_len, :] = k_scale[:, :, start:end, :].to(self.k_scale_pool.dtype)
+                    self.v_scale_pool[phys_id, :, :, :block_len, :] = v_scale[:, :, start:end, :].to(self.v_scale_pool.dtype)
+        except Exception:
+            for pid in allocated_blocks:
+                self.free_block(pid)
+            raise
 
         self.canonical_registry[chunk.chunk_id] = allocated_blocks
         self.canonical_lengths[chunk.chunk_id] = length
         self.canonical_lru[chunk.chunk_id] = time.time()
+        self.canonical_chunk_meta[chunk.chunk_id] = self._capture_chunk_spill_meta(chunk)
         return allocated_blocks
 
     def assemble_dag_sequence(
@@ -480,10 +535,11 @@ class BlockManager:
         Therefore, delta = G_c - sink_offset.
         """
         table = OffsetBlockTable(seq_id=seq_id, block_size=self.block_size)
+        protected = {chunk.chunk_id for chunk, _ in chunk_sequence}
 
         for chunk, global_start in chunk_sequence:
             delta = global_start - sink_offset
-            phys_blocks = self.register_canonical_chunk(chunk)
+            phys_blocks = self.register_canonical_chunk(chunk, protected_chunks=protected)
             self.touch(chunk.chunk_id)
 
             remaining = chunk.length

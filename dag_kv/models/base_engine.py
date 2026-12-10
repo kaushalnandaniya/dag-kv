@@ -17,17 +17,20 @@ from abc import ABC
 import bisect
 from collections import OrderedDict
 import math
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 import weakref
 import torch
 from transformers import PreTrainedModel, PreTrainedTokenizer
 
 from dag_kv.core.block_manager import BlockManager, LogicalBlock, OffsetBlockTable
 from dag_kv.core.lse_probe import (
+    CONFLICT_PRUNE_PROTECT_THRESHOLD,
     BridgeSelectionResult,
     LSEProbe,
+    allocate_hybrid_query_guided_masks,
     compute_lse_perturbation,
     compute_query_relevance_scores,
+    detect_conflicting_override_chunks,
 )
 from dag_kv.core.rope_adjoint import compute_inv_freq, rotate_half
 from dag_kv.core.sink_canonicalizer import CanonicalChunk, SinkCanonicalizer
@@ -403,6 +406,7 @@ class DAGKVEngine(ABC):
         self,
         content: Union[str, List[int], torch.Tensor],
         metadata: Optional[Dict] = None,
+        protected_chunks: Optional[Set[str]] = None,
     ) -> CanonicalChunk:
         """Prefills and caches a document chunk starting at canonical position 4.
 
@@ -435,7 +439,9 @@ class DAGKVEngine(ABC):
             )
             if disk_chunk is not None:
                 self._ensure_sink_block_initialized()
-                self.block_manager.register_canonical_chunk(disk_chunk)
+                self.block_manager.register_canonical_chunk(
+                    disk_chunk, protected_chunks=protected_chunks
+                )
                 disk_chunk.release_full_kv(self.block_manager)
                 self._chunk_cache[chunk_hash] = disk_chunk
                 return disk_chunk
@@ -539,9 +545,16 @@ class DAGKVEngine(ABC):
             q_probe_full=q1_rot_full,
         )
 
-        self.block_manager.register_canonical_chunk(canonical_chunk)
-        if self.block_manager.disk_store is not None and hasattr(self.block_manager.disk_store, "save_chunk"):
-            self.block_manager.disk_store.save_chunk(canonical_chunk, metadata=metadata)
+        self.block_manager.register_canonical_chunk(
+            canonical_chunk, protected_chunks=protected_chunks
+        )
+        disk_store = self.block_manager.disk_store
+        if (
+            disk_store is not None
+            and hasattr(disk_store, "save_chunk")
+            and not getattr(disk_store, "lazy_spill", False)
+        ):
+            disk_store.save_chunk(canonical_chunk, metadata=metadata)
 
         # Free duplicate full-layer GPU KV tensors; keep compact Layer-1 probe + pool reference
         canonical_chunk.release_full_kv(self.block_manager)
@@ -556,30 +569,80 @@ class DAGKVEngine(ABC):
         self._invalidate_prefixes_containing(chunk_id)
         return evicted
 
+    def _resolve_live_chunks(self, chunks: List[CanonicalChunk]) -> List[CanonicalChunk]:
+        """Returns up-to-date CanonicalChunk handles bound to the active BlockManager."""
+        return [self._chunk_cache.get(c.chunk_id, c) for c in chunks]
+
     def assemble_prompt_dag(
         self,
         chunks: List[CanonicalChunk],
         seq_id: str = "seq_0",
     ) -> Tuple[OffsetBlockTable, List[int]]:
-        """Assembles logical block table for a sequence of chunks."""
+        """Assembles logical block table for a sequence of chunks.
+
+        Transparently reloads any canonical chunks that were lazily evicted from HBM
+        (from Tier-2/Tier-3 DiskKVCache or re-prefill fallback) while protecting all
+        sibling chunks in `chunks` from evicting one another during reload.
+        """
         if self._sink_phys_block is None and self._num_sink > 0:
             self._ensure_sink_block_initialized()
+
+        bm = self.block_manager
+        disk_store = bm.disk_store
+        protected: Set[str] = {c.chunk_id for c in chunks}
+        protected.add("__canonical_sink__")
+
+        resolved_chunks: List[CanonicalChunk] = []
+        for chunk in chunks:
+            cid = chunk.chunk_id
+            if cid not in bm.canonical_registry:
+                reloaded: Optional[CanonicalChunk] = None
+                if disk_store is not None and hasattr(disk_store, "load_chunk"):
+                    reloaded = disk_store.load_chunk(cid, device=bm.device, dtype=self.dtype)
+                if reloaded is not None:
+                    num_blks = (reloaded.length + self.block_size - 1) // self.block_size
+                    bm.ensure_capacity(num_blks, protected_chunks=protected)
+                    bm.register_canonical_chunk(reloaded, protected_chunks=protected)
+                    reloaded.release_full_kv(bm)
+                    self._chunk_cache[cid] = reloaded
+                    chunk = reloaded
+                elif chunk.has_materialized_kv:
+                    num_blks = (chunk.length + self.block_size - 1) // self.block_size
+                    bm.ensure_capacity(num_blks, protected_chunks=protected)
+                    bm.register_canonical_chunk(chunk, protected_chunks=protected)
+                    chunk.release_full_kv(bm)
+                    self._chunk_cache[cid] = chunk
+                else:
+                    num_blks = (chunk.length + self.block_size - 1) // self.block_size
+                    bm.ensure_capacity(num_blks, protected_chunks=protected)
+                    chunk = self.prefill_canonical_chunk(
+                        chunk.token_ids,
+                        metadata=chunk.metadata,
+                        protected_chunks=protected,
+                    )
+            else:
+                cached = self._chunk_cache.get(cid)
+                if cached is not None:
+                    chunk = cached
+                bm.touch(cid)
+            resolved_chunks.append(chunk)
+
         chunk_sequence = []
         global_pos = self._num_sink if self._sink_phys_block is not None else 0
         all_tokens = list(self.canonicalizer.sink_token_ids) if self._sink_phys_block is not None else []
 
-        for chunk in chunks:
+        for chunk in resolved_chunks:
             chunk_sequence.append((chunk, global_pos))
             global_pos += chunk.length
             all_tokens.extend(chunk.token_ids.tolist())
 
-        table = self.block_manager.assemble_dag_sequence(
+        table = bm.assemble_dag_sequence(
             seq_id=seq_id,
             chunk_sequence=chunk_sequence,
             sink_offset=self._num_sink,
         )
         if self._sink_phys_block is not None:
-            self.block_manager.physical_metadata[self._sink_phys_block].ref_count += 1
+            bm.physical_metadata[self._sink_phys_block].ref_count += 1
             sink_logical = LogicalBlock(
                 logical_idx=0,
                 physical_idx=self._sink_phys_block,
@@ -650,6 +713,45 @@ class DAGKVEngine(ABC):
         q_emb = self.embed_tokens(q_t)
         c_emb = self.embed_tokens(all_c_ids)
         return compute_query_relevance_scores(c_emb, q_emb, lengths)
+
+    def _detect_conflict_chunks(
+        self,
+        chunks: List[CanonicalChunk],
+        start_chunk_idx: int,
+        rels: List[torch.Tensor],
+    ) -> Set[int]:
+        """Decodes only high-Query-IDF candidate chunks to detect cross-chunk overrides."""
+        if not rels or not hasattr(self.tokenizer, "decode"):
+            return set()
+        cand_texts: Dict[int, str] = {}
+        for idx_rel, r in enumerate(rels):
+            if r.numel() == 0:
+                continue
+            rmax = float(r.max().item())
+            rdens = float((r > 0.35).float().mean().item())
+            if rmax >= 0.45 and rdens >= 0.15:
+                c = chunks[start_chunk_idx + idx_rel]
+                try:
+                    cand_texts[idx_rel] = self.tokenizer.decode(
+                        c.token_ids.tolist(), skip_special_tokens=True
+                    )
+                except Exception:
+                    continue
+        if not cand_texts:
+            return set()
+        prior_texts: Optional[List[str]] = None
+        if len(cand_texts) == 1 and start_chunk_idx > 0:
+            prior_texts = []
+            for p_idx in range(start_chunk_idx):
+                pc = chunks[p_idx]
+                if pc.length >= 16:
+                    try:
+                        prior_texts.append(
+                            self.tokenizer.decode(pc.token_ids.tolist(), skip_special_tokens=True)
+                        )
+                    except Exception:
+                        pass
+        return detect_conflicting_override_chunks(cand_texts, rels, prior_texts=prior_texts)
 
     def _apply_cached_prefix_deltas(
         self,
@@ -778,6 +880,7 @@ class DAGKVEngine(ABC):
         suffix_ids: Optional[List[int]] = None,
         query_guided: Optional[bool] = None,
         precomputed_rels: Optional[List[torch.Tensor]] = None,
+        precomputed_conflicts: Optional[Set[int]] = None,
     ):
         """Runs exact RoPE-aware Layer-1 LSE probing for chunks[start_chunk_idx:].
 
@@ -820,9 +923,7 @@ class DAGKVEngine(ABC):
         per_chunk_slices: List[Tuple[int, List[int], int, int]] = []
 
         if rels is not None:
-            chunk_scores: List[torch.Tensor] = []
             chunk_alphas: List[torch.Tensor] = []
-            total_len = 0
             for idx_rel, chunk_idx in enumerate(range(start_chunk_idx, len(chunks))):
                 target_chunk = chunks[chunk_idx]
                 target_start = chunk_starts[chunk_idx]
@@ -853,53 +954,49 @@ class DAGKVEngine(ABC):
                     base=self.rope_base,
                     inv_freq=self.inv_freq,
                 )
-                rel = rels[idx_rel]
-                score = alpha + 4.0 * rel
-                if score.numel() > 0:
-                    score[0] = max(float(score[0].item()), float(alpha.max().item()) + 0.5)
                 chunk_alphas.append(alpha)
-                chunk_scores.append(score)
-                total_len += target_chunk.length
 
-            if total_len > 0:
-                all_scores = torch.cat(chunk_scores, dim=0)
-                budget = max(len(chunks) - start_chunk_idx, int(round(total_len * k_pct)))
-                budget = min(budget, total_len)
-                _, top_flat = torch.topk(all_scores, k=budget, largest=True, sorted=False)
-                selected_mask = torch.zeros(total_len, dtype=torch.bool, device=self.device)
-                selected_mask[top_flat] = True
+            conflict_idxs = (
+                precomputed_conflicts
+                if precomputed_conflicts is not None
+                else self._detect_conflict_chunks(chunks, start_chunk_idx, rels)
+            )
+            sel_masks, chunk_scores = allocate_hybrid_query_guided_masks(
+                chunk_alphas,
+                rels,
+                top_k_percent=k_pct,
+                repulsion_radius=self.lse_probe.repulsion_radius,
+                conflict_chunk_indices=conflict_idxs,
+            )
+            for idx_rel, chunk_idx in enumerate(range(start_chunk_idx, len(chunks))):
+                target_chunk = chunks[chunk_idx]
+                target_start = chunk_starts[chunk_idx]
+                cmask = sel_masks[idx_rel]
+                b_local = torch.nonzero(cmask, as_tuple=False).view(-1)
+                b_global = b_local + target_start
+                n_sel = int(b_local.numel())
+                score_c = chunk_scores[idx_rel]
 
-                flat_off = 0
-                for idx_rel, chunk_idx in enumerate(range(start_chunk_idx, len(chunks))):
-                    target_chunk = chunks[chunk_idx]
-                    target_start = chunk_starts[chunk_idx]
-                    cmask = selected_mask[flat_off : flat_off + target_chunk.length]
-                    flat_off += target_chunk.length
-                    b_local = torch.nonzero(cmask, as_tuple=False).view(-1)
-                    b_global = b_local + target_start
-                    n_sel = int(b_local.numel())
-                    alpha = chunk_alphas[idx_rel]
-
-                    all_bridge_results.append(
-                        BridgeSelectionResult(
-                            bridge_indices=b_local,
-                            global_bridge_indices=b_global,
-                            alpha_scores=alpha,
-                            top_k_percent=(n_sel / float(target_chunk.length)) if target_chunk.length > 0 else 0.0,
-                            num_bridge_tokens=n_sel,
-                            chunk_length=target_chunk.length,
-                        )
+                all_bridge_results.append(
+                    BridgeSelectionResult(
+                        bridge_indices=b_local,
+                        global_bridge_indices=b_global,
+                        alpha_scores=score_c,
+                        top_k_percent=(n_sel / float(target_chunk.length)) if target_chunk.length > 0 else 0.0,
+                        num_bridge_tokens=n_sel,
+                        chunk_length=target_chunk.length,
                     )
-                    s_off = repaired_total
-                    repaired_total += n_sel
-                    if n_sel > 0:
-                        all_token_ids.append(target_chunk.token_ids.to(self.device)[b_local])
-                        all_global_pos.append(b_global)
-                        all_canon_pos.append(self._num_sink + b_local)
-                        all_bridge_alphas.append(alpha[b_local])
-                        per_chunk_slices.append((chunk_idx, b_global.tolist(), s_off, repaired_total))
-                    else:
-                        per_chunk_slices.append((chunk_idx, [], s_off, repaired_total))
+                )
+                s_off = repaired_total
+                repaired_total += n_sel
+                if n_sel > 0:
+                    all_token_ids.append(target_chunk.token_ids.to(self.device)[b_local])
+                    all_global_pos.append(b_global)
+                    all_canon_pos.append(self._num_sink + b_local)
+                    all_bridge_alphas.append(score_c[b_local])
+                    per_chunk_slices.append((chunk_idx, b_global.tolist(), s_off, repaired_total))
+                else:
+                    per_chunk_slices.append((chunk_idx, [], s_off, repaired_total))
 
             return (
                 repaired_total,
@@ -984,6 +1081,7 @@ class DAGKVEngine(ABC):
         across repeated leading chunk prefixes in <0.5 ms), batched CoW shadow allocation,
         tiled BLOCK_M=16 quantized attention, and optional mid-depth pyramid pruning.
         """
+        chunks = self._resolve_live_chunks(chunks)
         k_pct = top_k_percent if top_k_percent is not None else self.bridge_top_k
         if len(chunks) <= 1 or k_pct <= 0.0:
             return {"num_repaired": 0, "prefix_bypass_chunks": len(chunks), "prefix_bypass_hit": True, "bridge_results": []}
@@ -1053,7 +1151,8 @@ class DAGKVEngine(ABC):
         for l_idx, layer in enumerate(self.get_layers()):
             if l_idx in active_schedule and n_b > 1:
                 keep_ratio = float(active_schedule[l_idx])
-                new_k = max(1, min(n_b, int(round(n_b * keep_ratio))))
+                protected_cnt = int((cat_alphas >= CONFLICT_PRUNE_PROTECT_THRESHOLD).sum().item())
+                new_k = max(1, min(n_b, max(int(round(n_b * keep_ratio)), protected_cnt)))
                 if new_k < n_b:
                     _, top_idx = torch.topk(cat_alphas, k=new_k, largest=True, sorted=False)
                     keep_idx, _ = torch.sort(top_idx)
@@ -1143,6 +1242,7 @@ class DAGKVEngine(ABC):
         sequential repair followed by suffix prefill because causal masking isolates
         bridge positions (< start_pos) from suffix positions (>= start_pos).
         """
+        chunks = self._resolve_live_chunks(chunks)
         q_len = len(token_ids)
         if q_len == 0:
             raise ValueError("token_ids must be non-empty")
@@ -1159,18 +1259,23 @@ class DAGKVEngine(ABC):
         if len(chunks) > 1 and k_pct > 0.0:
             use_qg = (query_guided if query_guided is not None else self.enable_query_guided_bridge) and 0.0 < k_pct < 1.0
             rels_all: Optional[List[torch.Tensor]] = None
+            conflicts_all: Set[int] = set()
             req_gpos: Optional[Dict[int, List[int]]] = None
             if use_qg:
                 rels_all = self._compute_suffix_query_relevance(chunks, 1, token_ids)
                 if rels_all is not None and any(r.numel() > 0 and float(r.max().item()) > 1e-3 for r in rels_all):
+                    conflicts_all = self._detect_conflict_chunks(chunks, 1, rels_all)
                     sink_off = self._num_sink if self._sink_phys_block is not None else 0
                     cur_off = sink_off + chunks[0].length
                     req_gpos = {}
                     for idx_rel, r in enumerate(rels_all):
                         ci = idx_rel + 1
-                        hot = torch.nonzero(r > 0.35, as_tuple=False).view(-1)
-                        if hot.numel() > 0:
-                            req_gpos[ci] = (hot + cur_off).tolist()
+                        if idx_rel in conflicts_all:
+                            req_gpos[ci] = list(range(cur_off, cur_off + chunks[ci].length))
+                        else:
+                            hot = torch.nonzero(r > 0.35, as_tuple=False).view(-1)
+                            if hot.numel() > 0:
+                                req_gpos[ci] = (hot + cur_off).tolist()
                         cur_off += chunks[ci].length
                 else:
                     rels_all = None
@@ -1180,6 +1285,11 @@ class DAGKVEngine(ABC):
             )
             if matched_chunks < len(chunks):
                 sub_rels = rels_all[matched_chunks - 1 :] if rels_all is not None else None
+                sub_conflicts = (
+                    {i - (matched_chunks - 1) for i in conflicts_all if i >= matched_chunks - 1}
+                    if rels_all is not None
+                    else None
+                )
                 (
                     repaired_total,
                     all_bridge_results,
@@ -1196,6 +1306,7 @@ class DAGKVEngine(ABC):
                     suffix_ids=token_ids,
                     query_guided=use_qg,
                     precomputed_rels=sub_rels,
+                    precomputed_conflicts=sub_conflicts,
                 )
 
         # Fast path: 100% prefix hit (or single chunk / zero bridge tokens) -> pure suffix prefill!
@@ -1278,7 +1389,8 @@ class DAGKVEngine(ABC):
             # Optional pyramid pruning applies ONLY to bridge tokens; all q_len suffix tokens stay intact
             if l_idx in active_schedule and n_b > 1:
                 keep_ratio = float(active_schedule[l_idx])
-                new_k = max(1, min(n_b, int(round(n_b * keep_ratio))))
+                protected_cnt = int((cat_alphas >= CONFLICT_PRUNE_PROTECT_THRESHOLD).sum().item())
+                new_k = max(1, min(n_b, max(int(round(n_b * keep_ratio)), protected_cnt)))
                 if new_k < n_b:
                     _, top_idx = torch.topk(cat_alphas, k=new_k, largest=True, sorted=False)
                     keep_b, _ = torch.sort(top_idx)

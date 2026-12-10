@@ -1,0 +1,236 @@
+{
+  "mode": "cluster",
+  "gpus": [
+    "NVIDIA H200 NVL"
+  ],
+  "whisper_model": "openai/whisper-tiny.en",
+  "voice_asr_transcripts": {
+    "voice_01_standup": {
+      "speaker": "en-US-GuyNeural",
+      "duration_s": 14.71,
+      "asr_ms": 515.83,
+      "source_text": "Morning standup voice note for ticket INC-209. Initial staging port for gateway router is 6140, fallback pool uses sandbox token SAND-101, and initial retry budget is 2 retries before paging on-call.",
+      "whisper_transcript": "Warning stand-up voice note for ticketing 209. Initial staging port for Gateway router is 6,140. Fallback pool uses sandbox token San 101, and initial retry budget is two retries before paging on call."
+    },
+    "voice_02_override": {
+      "speaker": "en-US-AriaNeural",
+      "duration_s": 18.7,
+      "asr_ms": 267.19,
+      "source_text": "Urgent override updating earlier standup ticket INC-209. Do not use staging port 6140 anymore. Move live ingress port for gateway router to 9743, and replace old sandbox token with canary token ZETA-418 immediately.",
+      "whisper_transcript": "Urgent override updating earlier stand-up ticket Inc. 209. Do not use staging port 6140 anymore. Move live ingress port for Gateway router to 9743 and replace old sandbox token with Canary token Zeta 418 immediately."
+    },
+    "voice_03_arch": {
+      "speaker": "en-GB-SoniaNeural",
+      "duration_s": 16.46,
+      "asr_ms": 276.6,
+      "source_text": "Architecture voice memo linking Slack alert OPS-884 to ast_chunker.py. Keep ASTDeltaCache incremental invalidation active, and watch ring LSE error ERR_RING_LSE_91.",
+      "whisper_transcript": "Architecture Voice Memo Linking Slack Alert OPS 884 to AskT Underscore Chunker.py. Keep AST Delta Cache incremental invalidation active, and watch Ring LSE era ERR underscore Ring Underscore LSE underscore 91."
+    },
+    "voice_04_field_patch": {
+      "speaker": "en-IN-PrabhatNeural",
+      "duration_s": 20.98,
+      "asr_ms": 278.93,
+      "source_text": "Quick field update for INC-209 and OPS-884. Increase ERR_RING_LSE_91 retry budget from 2 up to 5 retries, verify checksum CHK-7059, and require shard quorum QUORUM-62.",
+      "whisper_transcript": "Quick field update for INC to 0.09 and OPS 884. Increase our underscore ring underscore LSE underscore 91 retried budget from 2 up to 5 retries. Verify check some check 70.59 and require short quorum quorum 62."
+    },
+    "voice_05_post_edit": {
+      "speaker": "en-US-JennyNeural",
+      "duration_s": 11.66,
+      "asr_ms": 113.54,
+      "source_text": "Post-deploy voice patch following ledger hotfix. Cap billing batch size at 772 items and bind fallback telemetry socket to port 8895.",
+      "whisper_transcript": "Post-deploy voice patch following ledger hotfix. Cap billing batch size at 772 items and bind fallback telemetry socket to port 8895."
+    }
+  },
+  "model_brutal_trials": [
+    {
+      "model": "Qwen/Qwen2.5-32B-Instruct",
+      "sharded_multi_gpu": false,
+      "warm_index_ms": 2007.35,
+      "trial_1_chaos_permutations": [
+        {
+          "order": "order_1_interleaved",
+          "tokens": 9252,
+          "num_chunks": 34,
+          "dense_ttft_ms": 2227.72,
+          "dense_passed": true,
+          "dense_hits": "6/6",
+          "dag_ttft_ms": 480.55,
+          "dag_e2e_ms": 4155.05,
+          "dag_passed": false,
+          "dag_hits": "4/6",
+          "ttft_speedup_x": 4.64,
+          "dag_answer": "1. Active gateway override port: Not specified in the voice memos.\n2. Canary token: Zeta 418\n3. Updated retry budget: 2 retries\n4. Shard quo",
+          "dense_answer": "9743,Zeta 418,5,62,billing-worker-49,eu-central-shard-3"
+        },
+        {
+          "order": "order_2_voice_first",
+          "tokens": 9251,
+          "num_chunks": 34,
+          "dense_ttft_ms": null,
+          "dense_passed": null,
+          "dense_hits": null,
+          "dag_ttft_ms": 422.66,
+          "dag_e2e_ms": 4140.47,
+          "dag_passed": false,
+          "dag_hits": "5/6",
+          "ttft_speedup_x": null,
+          "dag_answer": "1. Active gateway override port: 6140\n2. Canary token: Zeta 418\n3. Updated retry budget: 5 retries\n4. Shard quorum: 62\n5. Crashed K8s pod na",
+          "dense_answer": null
+        },
+        {
+          "order": "order_3_mid_swap",
+          "tokens": 9252,
+          "num_chunks": 34,
+          "dense_ttft_ms": null,
+          "dense_passed": null,
+          "dense_hits": null,
+          "dag_ttft_ms": 479.94,
+          "dag_e2e_ms": 4196.87,
+          "dag_passed": false,
+          "dag_hits": "5/6",
+          "ttft_speedup_x": null,
+          "dag_answer": "1. Active gateway override port: 6140\n2. Canary token: Zeta 418\n3. Updated retry budget: 5 retries\n4. Shard quorum: 62\n5. Crashed K8s pod na",
+          "dense_answer": null
+        },
+        {
+          "order": "order_4_subset_noise",
+          "tokens": 3933,
+          "num_chunks": 18,
+          "dense_ttft_ms": 717.94,
+          "dense_passed": true,
+          "dense_hits": "6/6",
+          "dag_ttft_ms": 191.14,
+          "dag_e2e_ms": 1348.11,
+          "dag_passed": true,
+          "dag_hits": "6/6",
+          "ttft_speedup_x": 3.76,
+          "dag_answer": "9743, Zeta 418, 5, 62, billing-worker-49, eu-central-shard-3",
+          "dense_answer": "9743, Zeta 418, 5, 62, billing-worker-49, eu-central-shard-3"
+        }
+      ],
+      "trial_2_ast_edits_plus_voice_patch": {
+        "edit_sync_ms": 134.83,
+        "ast_token_reuse_pct_across_edited_plus_check": 56.23,
+        "dense_re_prefill_ms": 2099.69,
+        "dag_delta_ttft_ms": 298.15,
+        "dag_delta_e2e_ms": 2833.7,
+        "ttft_speedup_vs_dense_x": 7.04,
+        "passed": true,
+        "hits": "4/4",
+        "leaked_stale": [],
+        "dag_answer": "1. Updated gateway health path: `/readyz/v3`\n2. Updated gateway timeout_ms: `4850`\n3. Updated billing ledger batch cap: `772`\n4. Fallback te",
+        "dense_answer": "/readyz/v3,4850,772,8895"
+      },
+      "trial_3_tight_vram_lru_disk_thrash": null
+    },
+    {
+      "model": "Qwen/Qwen2.5-14B-Instruct",
+      "sharded_multi_gpu": false,
+      "warm_index_ms": 1156.63,
+      "trial_1_chaos_permutations": [
+        {
+          "order": "order_1_interleaved",
+          "tokens": 9252,
+          "num_chunks": 34,
+          "dense_ttft_ms": 1373.89,
+          "dense_passed": true,
+          "dense_hits": "6/6",
+          "dag_ttft_ms": 333.94,
+          "dag_e2e_ms": 2840.84,
+          "dag_passed": false,
+          "dag_hits": "4/6",
+          "ttft_speedup_x": 4.11,
+          "dag_answer": "Based on the voice memo overrides and the provided code, here are the updated values:\n\n1. Active gateway override port: `9743`\n2. Canary tok",
+          "dense_answer": "9743,Zeta 418,5,62,billing-worker-49,eu-central-shard-3"
+        },
+        {
+          "order": "order_2_voice_first",
+          "tokens": 9251,
+          "num_chunks": 34,
+          "dense_ttft_ms": null,
+          "dense_passed": null,
+          "dense_hits": null,
+          "dag_ttft_ms": 321.58,
+          "dag_e2e_ms": 2826.66,
+          "dag_passed": false,
+          "dag_hits": "4/6",
+          "ttft_speedup_x": null,
+          "dag_answer": "Based on the voice overrides and the provided code snippets, here are the updated values:\n\n1. **Active Gateway Override Port:** `9743`\n2. **",
+          "dense_answer": null
+        },
+        {
+          "order": "order_3_mid_swap",
+          "tokens": 9252,
+          "num_chunks": 34,
+          "dense_ttft_ms": null,
+          "dense_passed": null,
+          "dense_hits": null,
+          "dag_ttft_ms": 346.57,
+          "dag_e2e_ms": 2856.08,
+          "dag_passed": false,
+          "dag_hits": "4/6",
+          "ttft_speedup_x": null,
+          "dag_answer": "Based on the voice overrides and the provided code snippets, here are the updated values:\n\n1. **Active Gateway Override Port:** 9743\n2. **Ca",
+          "dense_answer": null
+        },
+        {
+          "order": "order_4_subset_noise",
+          "tokens": 3933,
+          "num_chunks": 18,
+          "dense_ttft_ms": 408.1,
+          "dense_passed": true,
+          "dense_hits": "6/6",
+          "dag_ttft_ms": 131.1,
+          "dag_e2e_ms": 693.31,
+          "dag_passed": false,
+          "dag_hits": "4/6",
+          "ttft_speedup_x": 3.11,
+          "dag_answer": "9743,Zeta 418,5,62,Unknown,big_brain_shard_group",
+          "dense_answer": "9743,Zeta 418,5,62,billing-worker-49,eu-central-shard-3"
+        }
+      ],
+      "trial_2_ast_edits_plus_voice_patch": {
+        "edit_sync_ms": 66.54,
+        "ast_token_reuse_pct_across_edited_plus_check": 56.23,
+        "dense_re_prefill_ms": 1287.25,
+        "dag_delta_ttft_ms": 233.65,
+        "dag_delta_e2e_ms": 1956.26,
+        "ttft_speedup_vs_dense_x": 5.51,
+        "passed": false,
+        "hits": "3/4",
+        "leaked_stale": [],
+        "dag_answer": "1. Updated gateway health path: `https://{host}/readyz/v3?timeout={GATEWAY_TIMEOUT_MS}`\n2. Updated gateway timeout_ms: `4850`\n3. Updated bil",
+        "dense_answer": "/readyz/v3,4850,772,8895"
+      },
+      "trial_3_tight_vram_lru_disk_thrash": {
+        "hbm_block_cap": 288,
+        "lazy_spill": true,
+        "rounds": 10,
+        "total_hbm_evictions_triggered": 14,
+        "disk_spill_writes": 12,
+        "disk_spill_loads": 5,
+        "passed_rounds": "9/10",
+        "dense_passed_rounds": "9/10",
+        "dag_vs_dense_agreement": "8/10",
+        "avg_ttft_ms": 350.36,
+        "free_blocks_end": 42
+      }
+    }
+  ],
+  "vllm_connector_brutal": {
+    "model": "Qwen/Qwen2.5-14B-Instruct",
+    "corpus_tokens": 2350,
+    "dense_ttft_ms": 246.12,
+    "dense_em": "3/3",
+    "connector_0pct_ttft_ms": 152.61,
+    "connector_0pct_speedup_x": 1.61,
+    "connector_0pct_em": "3/3",
+    "connector_cow_bridge_ttft_ms": 151.44,
+    "connector_cow_bridge_speedup_x": 1.63,
+    "connector_cow_bridge_em": "3/3",
+    "live_vllm_apc_reference": {
+      "apc_permuted_e2e_ms_mean": 299.89,
+      "apc_hit_rate_on_reordered_items": "0% (after prefix divergence)"
+    }
+  }
+}

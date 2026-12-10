@@ -26,11 +26,48 @@ Supports three selection strategies:
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+import re
+from typing import Dict, List, Optional, Set, Tuple
 import torch
 import torch.nn.functional as F
 
 from .rope_adjoint import apply_adjoint_rope, apply_rope_half
+
+# Score constants for Conflict-Aware Selective Chunk Escalation & Pyramid Pruning protection
+CONFLICT_ESCALATION_SCORE: float = 8.0
+CONFLICT_PRUNE_PROTECT_THRESHOLD: float = 7.5
+
+_SUPERSEDING_CUE_RE = re.compile(
+    r"\b(?:"
+    r"overrid(?:e|es|ing|den)|supersed(?:e|es|ed|ing)|"
+    r"deprecat(?:e|es|ed|ing)|replac(?:e|es|ed|ing)|"
+    r"do\s+not\s+use|don't\s+use|no\s+longer|anymore|"
+    r"instead\s+of|rather\s+than|roll(?:ed|ing)?\s+back|"
+    r"amend(?:ed|ment)?|revis(?:ed|ion)|"
+    r"(?:chang(?:e|ed|ing)|mov(?:e|ed|ing)|bump(?:ed|ing)?|updat(?:e|ed|ing)|"
+    r"switch(?:ed|ing)?|migrat(?:e|ed|ing)|redirect(?:ed|ing)?|"
+    r"increas(?:e|ed|ing)|decreas(?:e|ed|ing)|rais(?:e|ed|ing)|lower(?:ed|ing)?)"
+    r"\b[^.!?\n]{0,64}\bto\b|"
+    r"previously|formerly|effective\s+immediately"
+    r")\b",
+    re.IGNORECASE,
+)
+_COMMA_NUM_RE = re.compile(r"(?<=\d),(?=\d)")
+_NUM_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)*\b")
+_SPELLED_NUMS = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+}
+_SPELLED_NUM_RE = re.compile(r"\b(" + "|".join(_SPELLED_NUMS.keys()) + r")\b", re.IGNORECASE)
+_WORD_TOKEN_RE = re.compile(r"[a-zA-Z]{4,}")
+_GENERIC_STOPWORDS = frozenset({
+    "that", "this", "with", "from", "have", "were", "been", "will", "into",
+    "your", "their", "about", "there", "which", "when", "what", "only",
+    "after", "before", "over", "under", "should", "could", "would", "also",
+    "true", "false", "none", "return", "self", "import", "class", "async",
+    "file", "line", "value", "values", "using", "used", "make", "need",
+    "token", "tokens", "block", "blocks", "cache", "chunk", "chunks",
+})
 
 
 @dataclass
@@ -147,7 +184,7 @@ def compute_query_relevance_scores(
     chunk_lengths: List[int],
     window_right: int = 16,
     window_left: int = 4,
-    idf_cutoff: float = 0.02,
+    idf_cutoff: float = 0.05,
     z_threshold: float = 2.5,
 ) -> List[torch.Tensor]:
     """Computes Neural-IDF Suffix-to-Chunk Relevance for Query-Guided LSE Bridge Repair.
@@ -437,3 +474,255 @@ class LSEProbe:
             top_k_percent=top_k_percent,
             strategy=strategy,
         )
+
+
+def detect_conflicting_override_chunks(
+    chunk_texts: Dict[int, str],
+    chunk_rels: List[torch.Tensor],
+    prior_texts: Optional[List[str]] = None,
+    min_rel_max: float = 0.50,
+    min_rel_density: float = 0.20,
+) -> Set[int]:
+    """Detects query-relevant chunks involved in cross-chunk factual/temporal overrides.
+
+    Uses purely domain-agnostic signals (no task-specific keywords):
+      1. Query-IDF pre-filter restricting analysis to chunks actually targeted by the query.
+      2. General English revision/negation/superseding discourse cues (`override`, `supersede`,
+         `do not use`, `instead of`, `deprecated`, `move/increase/switch ... to`, etc.).
+      3. Direct value-replacement conflict: a superseding chunk `S` shares topical words and
+         a cited stale numeric value with another chunk `O`, while introducing a new distinct
+         replacement value not present in `O` (preventing false positives on non-conflicting
+         code files or already-updated versions).
+
+    Returns a set of indices into `chunk_rels` whose tokens should be escalated for full
+    Copy-on-Write bridge repair. Returns an empty set on clean non-conflicting queries so
+    standard RAG/code benchmarks incur zero extra bridge tokens or latency.
+    """
+    candidates: List[int] = []
+    for idx, txt in chunk_texts.items():
+        if not txt or idx < 0 or idx >= len(chunk_rels):
+            continue
+        r = chunk_rels[idx]
+        if r.numel() == 0:
+            continue
+        rmax = float(r.max().item())
+        rdens = float((r > 0.35).float().mean().item())
+        if rmax >= min_rel_max and rdens >= min_rel_density:
+            candidates.append(idx)
+
+    if not candidates:
+        return set()
+
+    _target_val_re = re.compile(r"\bto\s+(\d+(?:\.\d+)*)\b", re.IGNORECASE)
+
+    def _extract_profile(text: str):
+        norm = _COMMA_NUM_RE.sub("", text)
+        has_cue = bool(_SUPERSEDING_CUE_RE.search(norm))
+        nums = set(_NUM_TOKEN_RE.findall(norm))
+        for m in _SPELLED_NUM_RE.findall(norm):
+            nums.add(_SPELLED_NUMS[m.lower()])
+        target_vals = set(_target_val_re.findall(norm))
+        # 4-char prefix stems match morphological/ASR inflections (e.g. retry/retried/retries)
+        stems = {
+            w[:4].lower()
+            for w in _WORD_TOKEN_RE.findall(norm)
+            if w.lower() not in _GENERIC_STOPWORDS
+        }
+        return has_cue, nums, target_vals, stems
+
+    def _is_direct_override_pair(prof_sup, prof_other) -> bool:
+        cue_s, nums_s, targets_s, words_s = prof_sup
+        _, nums_o, _, words_o = prof_other
+        if not cue_s or len(words_s & words_o) < 2:
+            return False
+        if not nums_s or not nums_o:
+            return False
+        # If `other` ALREADY contains all explicit replacement targets (`to <val>`), it is already updated!
+        if targets_s and targets_s.issubset(nums_o):
+            return False
+        shared_vals = nums_s & nums_o
+        new_vals = nums_s - nums_o
+        return bool(shared_vals and new_vals)
+
+    profiles = {idx: _extract_profile(chunk_texts[idx]) for idx in candidates}
+    conflicts: Set[int] = set()
+
+    # Pairwise check across query-relevant candidate chunks
+    for i_pos in range(len(candidates)):
+        ci = candidates[i_pos]
+        pi = profiles[ci]
+        for j_pos in range(i_pos + 1, len(candidates)):
+            cj = candidates[j_pos]
+            pj = profiles[cj]
+            if _is_direct_override_pair(pi, pj) or _is_direct_override_pair(pj, pi):
+                conflicts.add(ci)
+                conflicts.add(cj)
+
+    # Also compare superseding candidates against prior context chunks (e.g. 2-chunk [old, override])
+    if prior_texts:
+        prior_profiles = [_extract_profile(pt) for pt in prior_texts if pt]
+        for ci in candidates:
+            if ci in conflicts:
+                continue
+            pi = profiles[ci]
+            for pp in prior_profiles:
+                if _is_direct_override_pair(pi, pp) or _is_direct_override_pair(pp, pi):
+                    conflicts.add(ci)
+                    break
+
+    return conflicts
+
+
+def allocate_hybrid_query_guided_masks(
+    chunk_alphas: List[torch.Tensor],
+    chunk_rels: List[torch.Tensor],
+    top_k_percent: float = 0.04,
+    repulsion_radius: int = 2,
+    conflict_chunk_indices: Optional[Set[int]] = None,
+    conflict_max_ratio: float = 0.14,
+    conflict_max_tokens: int = 480,
+) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+    """Allocates bridge repair budget using Two-Tier Hybrid Submodular Floor + Bounded Query-Guided Surge.
+
+    Guarantees that every canonical chunk receives a minimal submodular structural floor
+    (boundary sink anchor + top LSE drift tokens, preventing unreconciled distractor degeneration
+    on many-file prompts) while concentrating the majority of the global `top_k_percent` budget
+    onto Query-IDF matched spans across voice/text/edited files.
+
+    When `conflict_chunk_indices` is non-empty, escalates the conflicting/superseding chunks
+    (strictly capped by `conflict_max_ratio` and `conflict_max_tokens`) and marks their tokens
+    with score >= `CONFLICT_ESCALATION_SCORE` so Pyramid Pruning preserves them across deep layers.
+    """
+    n_chunks = len(chunk_alphas)
+    if n_chunks == 0:
+        return [], []
+    dev = chunk_alphas[0].device
+    lengths = [int(a.numel()) for a in chunk_alphas]
+    total_len = sum(lengths)
+    if total_len == 0 or top_k_percent <= 0.0:
+        return (
+            [torch.zeros(L_c, dtype=torch.bool, device=dev) for L_c in lengths],
+            [a.clone() for a in chunk_alphas],
+        )
+
+    total_budget = min(total_len, max(n_chunks, int(round(total_len * top_k_percent))))
+    # Scale per-chunk submodular structural floor smoothly with context length (0.40 -> 0.70)
+    # so 20-50+ file long-context prompts keep every distractor chunk calibrated while preserving surge.
+    floor_frac = min(0.70, 0.40 + 0.30 * max(0.0, (total_len - 2048) / 4096.0))
+    floor_cap = min(total_budget, max(n_chunks, int(round(total_budget * floor_frac))))
+
+    # Tier 1: Per-chunk submodular boundary + drift structural floor
+    masks: List[torch.Tensor] = []
+    chunk_scores: List[torch.Tensor] = []
+    floor_used = 0
+    for idx, (alpha, rel, L_c) in enumerate(zip(chunk_alphas, chunk_rels, lengths)):
+        rel_d = rel.to(dev)
+        score = alpha + 4.0 * rel_d
+        mask = torch.zeros(L_c, dtype=torch.bool, device=dev)
+        if L_c > 0:
+            rem_chunks = n_chunks - idx
+            avail_floor = max(0, floor_cap - floor_used - (rem_chunks - 1))
+            target_k = max(1, int(round(floor_cap * (L_c / float(total_len))))) if avail_floor > 0 else 0
+            k_floor = min(L_c, avail_floor, target_k) if avail_floor > 0 else 0
+            if k_floor >= 1:
+                floor_alpha = alpha.clone()
+                floor_alpha[0] = float(floor_alpha.max().item()) + 0.5
+                sel = select_submodular_bridge_tokens(
+                    floor_alpha,
+                    top_k_percent=k_floor / float(L_c),
+                    min_tokens=k_floor,
+                    max_tokens=k_floor,
+                    repulsion_radius=repulsion_radius,
+                )
+                if sel.bridge_indices.numel() > 0:
+                    mask[sel.bridge_indices] = True
+                    floor_used += int(sel.bridge_indices.numel())
+            score[mask] = torch.maximum(score[mask], alpha[mask] + 0.35)
+        masks.append(mask)
+        chunk_scores.append(score)
+
+    # Tier 2: Global Query-Guided surge over remaining budget (bounded per-chunk on large repos)
+    rem_budget = max(0, total_budget - floor_used)
+    if rem_budget > 0:
+        cand_scores: List[torch.Tensor] = []
+        cand_chunk_ids: List[torch.Tensor] = []
+        cand_local_pos: List[torch.Tensor] = []
+        for idx, (score, mask) in enumerate(zip(chunk_scores, masks)):
+            unselected = torch.nonzero(~mask, as_tuple=False).view(-1)
+            if unselected.numel() == 0:
+                continue
+            cand_scores.append(score[unselected])
+            cand_chunk_ids.append(torch.full_like(unselected, idx))
+            cand_local_pos.append(unselected)
+
+        if cand_scores:
+            flat_s = torch.cat(cand_scores, dim=0)
+            flat_c = torch.cat(cand_chunk_ids, dim=0)
+            flat_p = torch.cat(cand_local_pos, dim=0)
+            take = min(rem_budget, int(flat_s.numel()))
+            _, order = torch.topk(flat_s, k=flat_s.numel() if n_chunks >= 8 else take, largest=True, sorted=True)
+            if n_chunks >= 8:
+                per_chunk_cap = max(12, int(round(rem_budget * 0.45)))
+                counts = [0] * n_chunks
+                chosen = 0
+                c_list = flat_c[order].tolist()
+                p_list = flat_p[order].tolist()
+                for ci, pi in zip(c_list, p_list):
+                    if counts[ci] < per_chunk_cap:
+                        masks[ci][pi] = True
+                        counts[ci] += 1
+                        chosen += 1
+                        if chosen >= take:
+                            break
+                if chosen < take:
+                    for ci, pi in zip(c_list, p_list):
+                        if not masks[ci][pi]:
+                            masks[ci][pi] = True
+                            chosen += 1
+                            if chosen >= take:
+                                break
+            else:
+                top_idx = order[:take]
+                for ci, pi in zip(flat_c[top_idx].tolist(), flat_p[top_idx].tolist()):
+                    masks[ci][pi] = True
+
+    # Tier 3 (Optional): Conflict-Aware Selective Chunk Escalation for cross-chunk overrides
+    if conflict_chunk_indices:
+        valid_conflicts = [ci for ci in conflict_chunk_indices if 0 <= ci < n_chunks and lengths[ci] > 0]
+        if valid_conflicts:
+            # Prioritize chunks with highest Query-IDF density (compact override memos first)
+            valid_conflicts.sort(
+                key=lambda ci: (
+                    float((chunk_rels[ci] > 0.35).float().mean().item()),
+                    float(chunk_rels[ci].mean().item()),
+                    -lengths[ci],
+                ),
+                reverse=True,
+            )
+            conflict_budget = min(
+                conflict_max_tokens,
+                max(128, int(round(total_len * conflict_max_ratio))),
+            )
+            for ci in valid_conflicts:
+                if conflict_budget <= 0:
+                    break
+                L_c = lengths[ci]
+                rel_d = chunk_rels[ci].to(dev)
+                if L_c <= conflict_budget and L_c <= 256:
+                    masks[ci][:] = True
+                    chunk_scores[ci] = torch.maximum(
+                        chunk_scores[ci],
+                        CONFLICT_ESCALATION_SCORE + chunk_alphas[ci] + rel_d,
+                    )
+                    conflict_budget -= L_c
+                else:
+                    take_c = min(L_c, conflict_budget)
+                    _, top_local = torch.topk(chunk_scores[ci], k=take_c, largest=True, sorted=False)
+                    masks[ci][top_local] = True
+                    chunk_scores[ci][top_local] = torch.maximum(
+                        chunk_scores[ci][top_local],
+                        CONFLICT_ESCALATION_SCORE + chunk_alphas[ci][top_local] + rel_d[top_local],
+                    )
+                    conflict_budget -= take_c
+
+    return masks, chunk_scores

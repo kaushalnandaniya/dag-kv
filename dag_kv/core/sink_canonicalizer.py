@@ -188,6 +188,8 @@ class CanonicalChunk:
         self._k_cache = None
         self._v_cache = None
         self._lse_local = None
+        if isinstance(self.metadata, dict):
+            self.metadata.pop("_prequantized", None)
 
     def to(self, device: Union[str, torch.device], non_blocking: bool = True) -> "CanonicalChunk":
         """Move chunk tensors to target device asynchronously."""

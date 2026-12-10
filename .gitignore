@@ -52,3 +52,6 @@ benchmarks/pareto_results.json
 assets/_video_src/
 assets/*.mp4
 assets/generate_*_video.py
+
+# Local cluster SSH credentials (never commit)
+.cluster_access.local

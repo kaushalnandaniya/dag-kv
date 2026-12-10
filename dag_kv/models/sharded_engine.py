@@ -13,14 +13,22 @@ from `benchmarks/` into a first-class, model-agnostic core engine supporting:
 
 import math
 import time
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 import weakref
 import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer
 
 from dag_kv.core.block_manager import BlockManager, OffsetBlockTable
-from dag_kv.core.lse_probe import LSEProbe
+from dag_kv.core.lse_probe import (
+    CONFLICT_PRUNE_PROTECT_THRESHOLD,
+    BridgeSelectionResult,
+    LSEProbe,
+    allocate_hybrid_query_guided_masks,
+    compute_lse_perturbation,
+    compute_query_relevance_scores,
+    detect_conflicting_override_chunks,
+)
 from dag_kv.core.rope_adjoint import compute_inv_freq, rotate_half
 from dag_kv.core.sink_canonicalizer import CanonicalChunk, SinkCanonicalizer
 from dag_kv.kernels import (
@@ -142,6 +150,8 @@ class ShardedDAGKVEngine:
             probe_layer=min(1, self.num_layers - 1),
             strategy=self.bridge_strategy,
         )
+        self._special_token_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
+        self.enable_query_guided_bridge: bool = True
 
     @classmethod
     def from_pretrained(
@@ -671,12 +681,67 @@ class ShardedDAGKVEngine:
         h = self.model.model.norm(h[:, -1:, :])
         return self.model.lm_head(h).squeeze(0).squeeze(0)
 
+    def _compute_suffix_query_relevance(
+        self,
+        chunks: List[CanonicalChunk],
+        suffix_ids: Optional[List[int]],
+    ) -> Optional[List[torch.Tensor]]:
+        """Computes Neural-IDF suffix-to-chunk relevance for chunks[1:] on embed_device."""
+        if not suffix_ids or len(chunks) <= 1:
+            return None
+        q_clean = [t for t in suffix_ids if t not in self._special_token_ids]
+        if not q_clean:
+            return None
+        target_chunks = chunks[1:]
+        lengths = [c.length for c in target_chunks]
+        if sum(lengths) == 0:
+            return None
+        emb_layer = self.model.get_input_embeddings()
+        q_t = torch.tensor(q_clean, dtype=torch.long, device=self.embed_device)
+        all_c_ids = torch.cat([c.token_ids.to(self.embed_device) for c in target_chunks], dim=0)
+        return compute_query_relevance_scores(emb_layer(all_c_ids), emb_layer(q_t), lengths)
+
+    def _detect_conflict_chunks(
+        self,
+        chunks: List[CanonicalChunk],
+        rels: List[torch.Tensor],
+    ) -> Set[int]:
+        """Decodes only high-Query-IDF candidate chunks to detect cross-chunk overrides."""
+        if not rels or not hasattr(self.tokenizer, "decode"):
+            return set()
+        cand_texts: Dict[int, str] = {}
+        for idx_rel, r in enumerate(rels):
+            if r.numel() == 0:
+                continue
+            rmax = float(r.max().item())
+            rdens = float((r > 0.35).float().mean().item())
+            if rmax >= 0.45 and rdens >= 0.15:
+                c = chunks[1 + idx_rel]
+                try:
+                    cand_texts[idx_rel] = self.tokenizer.decode(
+                        c.token_ids.tolist(), skip_special_tokens=True
+                    )
+                except Exception:
+                    continue
+        if not cand_texts:
+            return set()
+        prior_texts: Optional[List[str]] = None
+        if len(cand_texts) == 1 and chunks[0].length >= 16:
+            try:
+                prior_texts = [
+                    self.tokenizer.decode(chunks[0].token_ids.tolist(), skip_special_tokens=True)
+                ]
+            except Exception:
+                prior_texts = None
+        return detect_conflicting_override_chunks(cand_texts, rels, prior_texts=prior_texts)
+
     @torch.inference_mode()
     def repair_bridge_tokens(
         self,
         table: OffsetBlockTable,
         chunks: List[CanonicalChunk],
         top_k_percent: Optional[float] = None,
+        suffix_ids: Optional[List[int]] = None,
     ) -> Dict:
         k_pct = top_k_percent if top_k_percent is not None else self.bridge_top_k
         if len(chunks) <= 1 or k_pct <= 0.0:
@@ -691,39 +756,101 @@ class ShardedDAGKVEngine:
 
         l1_dev = self.layer_devices[min(1, self.num_layers - 1)]
         gqa = self.num_heads // self.num_kv_heads
+        layer1_ks = [c.get_layer1_k(device=l1_dev) for c in chunks]
+
+        rels: Optional[List[torch.Tensor]] = None
+        if self.enable_query_guided_bridge and 0.0 < k_pct < 1.0 and suffix_ids:
+            rels = self._compute_suffix_query_relevance(chunks, suffix_ids)
+            if rels is not None and not any(r.numel() > 0 and float(r.max().item()) > 1e-3 for r in rels):
+                rels = None
 
         all_results, all_toks, all_gpos, all_cpos, all_alphas = [], [], [], [], []
         repaired_total = 0
 
-        for idx in range(1, len(chunks)):
-            target_c = chunks[idx]
-            target_start = chunk_starts[idx]
-            k_priors, segs, seg_off = [], [], 0
-            for p_idx in range(idx):
-                kp = chunks[p_idx].get_layer1_k(device=l1_dev)
-                k_priors.append(kp)
-                segs.append((seg_off, seg_off + kp.shape[1], target_start - chunk_starts[p_idx]))
-                seg_off += kp.shape[1]
-            k_prior = torch.cat(k_priors, dim=1)
-            q_true = target_c.get_layer1_q(device=l1_dev)
-            q_probe = q_true if q_true is not None else target_c.get_layer1_k(device=l1_dev).repeat_interleave(gqa, dim=0)
-            lse_loc = target_c.get_layer1_lse(device=l1_dev)
+        if rels is not None:
+            chunk_alphas: List[torch.Tensor] = []
+            for idx in range(1, len(chunks)):
+                target_c = chunks[idx]
+                target_start = chunk_starts[idx]
+                k_priors, segs, seg_off = [], [], 0
+                for p_idx in range(idx):
+                    kp = layer1_ks[p_idx]
+                    k_priors.append(kp)
+                    segs.append((seg_off, seg_off + kp.shape[1], target_start - chunk_starts[p_idx]))
+                    seg_off += kp.shape[1]
+                k_prior = torch.cat(k_priors, dim=1)
+                q_true = target_c.get_layer1_q(device=l1_dev)
+                q_probe = q_true if q_true is not None else layer1_ks[idx].repeat_interleave(gqa, dim=0)
+                lse_loc = target_c.get_layer1_lse(device=l1_dev)
 
-            sel = self.lse_probe.probe_and_select(
-                q_probe=q_probe, k_prior=k_prior, lse_local=lse_loc,
-                chunk_global_offset=target_start, scale=self.sm_scale,
-                prior_segments=segs, base=self.rope_base, inv_freq=self.inv_freqs[l1_dev],
+                alpha = compute_lse_perturbation(
+                    q_probe, k_prior, lse_loc, scale=self.sm_scale,
+                    prior_segments=segs, base=self.rope_base, inv_freq=self.inv_freqs[l1_dev],
+                )
+                chunk_alphas.append(alpha)
+
+            conflict_idxs = self._detect_conflict_chunks(chunks, rels)
+            sel_masks, chunk_scores = allocate_hybrid_query_guided_masks(
+                chunk_alphas,
+                rels,
                 top_k_percent=k_pct,
+                repulsion_radius=self.lse_probe.repulsion_radius,
+                conflict_chunk_indices=conflict_idxs,
             )
-            all_results.append(sel)
-            repaired_total += sel.num_bridge_tokens
-            if sel.num_bridge_tokens > 0:
-                bl = sel.bridge_indices.to(self.embed_device)
-                bg = sel.global_bridge_indices.to(self.embed_device)
-                all_toks.append(target_c.token_ids.to(self.embed_device)[bl])
-                all_gpos.append(bg)
-                all_cpos.append(self._num_sink + bl)
-                all_alphas.append(sel.alpha_scores.to(self.embed_device)[bl])
+            for idx_rel, idx in enumerate(range(1, len(chunks))):
+                target_c = chunks[idx]
+                target_start = chunk_starts[idx]
+                cmask = sel_masks[idx_rel]
+                cscores = chunk_scores[idx_rel]
+                bl = torch.nonzero(cmask, as_tuple=False).view(-1).to(self.embed_device)
+                bg = bl + target_start
+                n_sel = int(bl.numel())
+                all_results.append(
+                    BridgeSelectionResult(
+                        bridge_indices=bl,
+                        global_bridge_indices=bg,
+                        alpha_scores=cscores,
+                        top_k_percent=(n_sel / float(target_c.length)) if target_c.length > 0 else 0.0,
+                        num_bridge_tokens=n_sel,
+                        chunk_length=target_c.length,
+                    )
+                )
+                repaired_total += n_sel
+                if n_sel > 0:
+                    all_toks.append(target_c.token_ids.to(self.embed_device)[bl])
+                    all_gpos.append(bg)
+                    all_cpos.append(self._num_sink + bl)
+                    all_alphas.append(cscores.to(self.embed_device)[bl])
+        else:
+            for idx in range(1, len(chunks)):
+                target_c = chunks[idx]
+                target_start = chunk_starts[idx]
+                k_priors, segs, seg_off = [], [], 0
+                for p_idx in range(idx):
+                    kp = layer1_ks[p_idx]
+                    k_priors.append(kp)
+                    segs.append((seg_off, seg_off + kp.shape[1], target_start - chunk_starts[p_idx]))
+                    seg_off += kp.shape[1]
+                k_prior = torch.cat(k_priors, dim=1)
+                q_true = target_c.get_layer1_q(device=l1_dev)
+                q_probe = q_true if q_true is not None else layer1_ks[idx].repeat_interleave(gqa, dim=0)
+                lse_loc = target_c.get_layer1_lse(device=l1_dev)
+
+                sel = self.lse_probe.probe_and_select(
+                    q_probe=q_probe, k_prior=k_prior, lse_local=lse_loc,
+                    chunk_global_offset=target_start, scale=self.sm_scale,
+                    prior_segments=segs, base=self.rope_base, inv_freq=self.inv_freqs[l1_dev],
+                    top_k_percent=k_pct,
+                )
+                all_results.append(sel)
+                repaired_total += sel.num_bridge_tokens
+                if sel.num_bridge_tokens > 0:
+                    bl = sel.bridge_indices.to(self.embed_device)
+                    bg = sel.global_bridge_indices.to(self.embed_device)
+                    all_toks.append(target_c.token_ids.to(self.embed_device)[bl])
+                    all_gpos.append(bg)
+                    all_cpos.append(self._num_sink + bl)
+                    all_alphas.append(sel.alpha_scores.to(self.embed_device)[bl])
 
         if repaired_total == 0:
             return {"num_repaired": 0, "bridge_results": all_results}
@@ -755,10 +882,17 @@ class ShardedDAGKVEngine:
             bm = self.block_managers[dev]
             layer = self.model.model.layers[l_idx]
 
-            # Pyramid prune when crossing stage boundary (e.g., 4% -> 1.5% before PCIe transfer!)
+            # Pyramid prune when crossing stage boundary (protecting conflict-escalated tokens)
             if dev != prev_dev:
                 if self.pyramid_prune_ratio < 1.0 and bridge_h.shape[0] > 1:
-                    new_k = max(1, int(round(bridge_h.shape[0] * self.pyramid_prune_ratio)))
+                    protected_cnt = int((cat_alphas >= CONFLICT_PRUNE_PROTECT_THRESHOLD).sum().item())
+                    new_k = max(
+                        1,
+                        min(
+                            bridge_h.shape[0],
+                            max(int(round(bridge_h.shape[0] * self.pyramid_prune_ratio)), protected_cnt),
+                        ),
+                    )
                     if new_k < bridge_h.shape[0]:
                         _, top_i = torch.topk(cat_alphas, k=new_k, largest=True, sorted=False)
                         keep, _ = torch.sort(top_i)
@@ -832,8 +966,8 @@ class ShardedDAGKVEngine:
         import uuid
         table, doc_tokens = self.assemble_prompt_dag(chunks, seq_id=f"sgen_{uuid.uuid4().hex[:8]}")
         try:
-            self.repair_bridge_tokens(table, chunks)
             suffix_ids = self.tokenizer.encode(prompt_suffix, add_special_tokens=False) if prompt_suffix else []
+            self.repair_bridge_tokens(table, chunks, suffix_ids=suffix_ids)
             cur_pos = len(doc_tokens)
             if suffix_ids:
                 logits = self.append_and_prefill_tokens(table, suffix_ids, start_pos=cur_pos)
