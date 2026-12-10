@@ -13,10 +13,18 @@ def main():
     args = parser.parse_args()
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    dtype = torch.float16 if device.startswith("cuda") else torch.float32
+    dtype = (
+        torch.bfloat16
+        if device.startswith("cuda") and torch.cuda.is_bf16_supported() and torch.cuda.get_device_capability(0)[0] >= 8
+        else (torch.float16 if device.startswith("cuda") else torch.float32)
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype, device_map=device).eval()
+    dev_map = None if device == "cpu" else device
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype, device_map=dev_map)
+    if device == "cpu":
+        model = model.to("cpu")
+    model = model.eval()
     engine = AutoDAGKVEngine.from_model(model, tokenizer, device=device, dtype=dtype, quantization="none")
 
     chunk = engine.prefill_canonical_chunk(

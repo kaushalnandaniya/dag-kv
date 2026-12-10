@@ -15,7 +15,11 @@ def main():
     args = parser.parse_args()
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    dtype = torch.float16 if device.startswith("cuda") else torch.float32
+    dtype = (
+        torch.bfloat16
+        if device.startswith("cuda") and torch.cuda.is_bf16_supported() and torch.cuda.get_device_capability(0)[0] >= 8
+        else (torch.float16 if device.startswith("cuda") else torch.float32)
+    )
 
     print(f"Loading {args.model} on {device} (quantization={args.quantization})...")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
@@ -54,8 +58,9 @@ def main():
         t1 = time.perf_counter()
         ans = dag.generate([chunks[k] for k in order], prompt_suffix=question, max_new_tokens=24)
         ms = (time.perf_counter() - t1) * 1000.0
+        clean_ans = ans.split("### FILE:")[0].strip().splitlines()[0].strip() if ans.strip() else ans.strip()
         print(f"\nOrder {order} ({ms:.1f} ms, 100% KV hit):")
-        print(f"  -> {ans.strip()}")
+        print(f"  -> {clean_ans}")
 
 
 if __name__ == "__main__":
