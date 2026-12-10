@@ -20,11 +20,13 @@ dag-kv serve \
   --host 0.0.0.0 --port 8000 \
   --model Qwen/Qwen2.5-7B-Instruct --sharded \
   --quantization k8v4 \
-  --bridge-strategy lse_hybrid --bridge-top-k 0.04 \
+  --bridge-strategy submodular --bridge-top-k 0.04 \
   --cuda-graphs \
   --disk-cache /var/cache/dag_kv --max-disk-gb 32 \
   --remote-cache-url http://cache-node:9100
 ```
+
+> `--disk-cache` uses `DiskKVCache(lazy_spill=True)` automatically, avoiding hot-prefill NVMe stalls and spilling chunks transparently only on LRU eviction.
 
 Alternatively, attach **Redis / Valkey** (`--redis-url redis://redis:6379/0`) or **AWS S3 / MinIO** (`--s3-bucket my-dagkv-bucket`) via `pip install "dag-kv[cluster]"`.
 

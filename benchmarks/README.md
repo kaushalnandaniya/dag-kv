@@ -2,6 +2,13 @@
 
 This directory contains all benchmark drivers, figure generators, and verified JSON result artifacts used in the DAG-KV repository and research paper.
 
+## Flagship `v0.10` Suites (Frontier `Qwen4-35B-A3B-FP8` Hybrid MoE & Brutal Multimodal Stress)
+
+| Suite | Script | Verified Artifact(s) |
+|---|---|---|
+| **`Qwen/Qwen4-35B-A3B-FP8` H200 Brutal Multimodal Suite** (30 Gated-DeltaNet + 10 QSA + 20B PLE, Dense vs Pure Associative vs Selective Conflict Replay across 4 chaos orders + live AST edits & Whisper voice #5) | [`bench_qwen4_35b_a3b_h200.py`](bench_qwen4_35b_a3b_h200.py) | [`h200_qwen4_35b_a3b_results.json`](h200_qwen4_35b_a3b_results.json) |
+| **Brutal Real-World Multimodal Stress Suite** (`Qwen2.5-32B`, `Qwen2.5-14B`, `Qwen2.5-7B` sharded, `Qwen2.5-3B`, `Llama-3.2-3B`, live Edge-TTS → Whisper GPU ASR voice memos, AST edits, tight-VRAM LRU NVMe thrash & live `vLLM` CoW Bridge) | [`bench_brutal_realworld_multimodal.py`](bench_brutal_realworld_multimodal.py) | [`h200_brutal_realworld_results.json`](h200_brutal_realworld_results.json), [`brutal_realworld_results.json`](brutal_realworld_results.json) |
+
 ## Flagship `v0.9.0` Suites (Zero-Fork CoW Bridge, `256K` Context Parallel & SGLang Adapter)
 
 | Suite | Script | Verified Artifact(s) |
@@ -46,7 +53,9 @@ ulimit -l unlimited
 NCCL_IB_HCA=bnxt_re0 NCCL_IB_GID_INDEX=0 NCCL_NET_GDR_LEVEL=0 NCCL_DMABUF_ENABLE=0 \
   python3 benchmarks/bench_multinode_rdma_100g.py --mode nccl --rank 0 --master-addr <NODE_A_IP>
 
-# 5. Reproduce v0.9.0 flagship benchmarks & regenerate publication figures from verified JSON artifacts
+# 5. Reproduce v0.10 / v0.9 flagship benchmarks & regenerate publication figures from verified JSON artifacts
+python3 benchmarks/bench_qwen4_35b_a3b_h200.py --model-path Qwen/Qwen4-35B-A3B-FP8
+python3 benchmarks/bench_brutal_realworld_multimodal.py --mode local
 python3 benchmarks/bench_v09_flagship.py
 python3 benchmarks/plot_v09_flagship.py
 python3 benchmarks/plot_v08_systems.py

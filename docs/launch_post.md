@@ -1,21 +1,20 @@
-# DAG-KV v0.9.0: Zero-Fork CoW Bridge Repair (`100%` EM in `vLLM`), `256K` Context Parallelism & Zero-Fork `SGLang` Radix/HiCache Adapter
+# DAG-KV `v0.10`: Position-Decoupled Graph KV Caching for Standard Transformers, DeepSeek MLA & Frontier `Qwen4-35B-A3B` Hybrid MoE
 
-**DAG-KV `v0.9.0`** is out now — building directly on our `v0.7.0` / `v0.8.0` Hopper H200, Blackwell RTX PRO 6000, and `100GbE RoCE` releases to close three major systems gaps:
+Standard LLM prefix caches (vLLM APC, SGLang RadixAttention) collapse to **0% cache hit rate** whenever retrieved RAG passages are reordered or a single function near the top of a file is edited.
 
-1. **Selective Sparse CoW Bridge Repair inside Zero-Fork `DAGKVvLLMConnector`:**
-   Previously (`v0.8.0`), zero-fork `vLLM` segment stitching achieved `6.08×–18.00×` TTFT but dropped EM on hard multi-hop permuted prompts when `0%` of boundary/high-norm tokens were refreshed. `DAGKVvLLMConnector(enable_bridge_repair=True)` now repairs only **`~3.85%–3.99%` boundary, KV-norm, and Query-IDF tokens** into request-private Copy-on-Write offsets across `vLLM` RFC `#42082` `4D [B, KVH, BS, 2*D]` KV caches while automatically supporting **Llama-3 piecewise scaled RoPE (`_build_inv_freq`)**.
-   - `Qwen2.5-3B-Instruct`: lifts `0/3 → 3/3 (100% EM)` at `4K` (**`5.13×`** TTFT) and `1/3 → 3/3 (100% EM)` at `6K` (**`6.88×`** TTFT).
-   - `meta-llama/Llama-3.2-3B-Instruct`: fixes piecewise scaled RoPE to **`3/3 (100% EM)`** at **`5.11×` (`4K`)** and **`6.19×` (`6K`)**.
-2. **`128K–256K+` Multi-GPU Ring / Context-Parallel Adjoint Attention (`ContextParallelAdjointEngine`):**
-   Extends Triton K8V4 and FP16 adjoint paged kernels with dynamic `max_abs_delta` RoPE `eff_bias`, `return_lse=True`, and CUDA-event stream overlap (`trust_delta_bias=True`). Merging exact online Log-Sum-Exp across shards transfers only **`4.06 KB/layer`**.
-   - Scales 36-layer `Qwen2.5-3B` up to **`262,144` (`256K`) tokens** across dual `11 GB` RTX 2080 Ti GPUs (`1,818.0 MB/GPU`, `5.07×` less VRAM than FP16 which OOMs at `>=128K`), achieving **`1.81×` (`128K`: `74.06 ms` vs `133.84 ms`)** and **`1.51×` (`256K`: `136.91 ms` vs `206.40 ms`)** over single-GPU K8V4 with **`8.0e-6` max diff**.
-3. **Zero-Fork SGLang RadixAttention & HiCache Permuted Adapter (`DAGKVSGLangRadixAdapter`):**
-   Lifts SGLang from `0% → 100%` permuted segment reuse without forking SGLang for both `MHATokenToKVPool` (`Qwen2.5-7B` 28L: `26.55 ms` @ `16K`, **`32.95 GB/s`**) and DeepSeek `MLATokenToKVPool` (`DeepSeek-V2-Lite` 27L: `29.90 ms` @ `32K`, **`31.74 GB/s`**, **`0.0` latent `c_kv` drift**).
-4. **Ergonomics & Polish:** Explicit `device=`/`dtype=` kwargs on `patch_hf_model`, Gradio 5/6 compatibility in `demo/app.py`, grouped weekly Dependabot PRs, and refreshed preprints (`paper/dag_kv_arxiv_preprint.pdf`, `paper/dag_kv_paper.pdf`).
+**DAG-KV `v0.10`** solves order-invariant KV reuse across **all three modern LLM architectures** — standard GQA Transformers, absorbed DeepSeek MLA, and frontier hybrid Gated-DeltaNet + QSA MoE models (`Qwen/Qwen4-35B-A3B`):
 
----
+1. **Frontier `Qwen/Qwen4-35B-A3B-FP8` Hybrid Engine (`HybridDeltaNetDAGKVEngine`):**
+   - Computes exact WY/UT associative affine state operators $(M_c, \Delta_c)$ for all 30 Gated-DeltaNet linear layers ($S_{\text{next}} = M_c S_{\text{prev}} + \Delta_c$), exact Partial Adjoint RoPE + bit-exact QSA indexer re-compression for all 10 sparse-attention layers, and Selective Conflict Replay (`2.6%` conflict tokens).
+   - Live on a single **NVIDIA H200 NVL (141 GB)** on a brutal 30-item multimodal corpus (22 real code/service files + 5 live noisy Whisper GPU ASR voice memos with contradictory overrides + K8s/Slack logs, ~9.6K tokens): **`24/24 (100%)`** across all 4 chaos permutations (**`4.23×`** TTFT / **`1.66×`** E2E vs Dense; **`13.06×`** pure-associative TTFT) and **`4/4 (100%, 0 stale leaks)`** on live AST edits + voice patch #5 (**`13.13×`** TTFT / **`2.24×`** E2E, `0` replayed tokens).
+2. **Production Storage & Override Hardening:**
+   - Lazy NVMe auto-spill on LRU eviction (`DiskKVCache(lazy_spill=True)`) with `protected_chunks` cold-reload pinning (`0` block leaks under tight-VRAM thrash).
+   - Domain-agnostic conflict-aware temporal override resolution (`detect_conflicting_override_chunks`) + smooth length-scaled structural bridge floors.
+3. **Zero-Fork Production Serving (`vLLM`, `SGLang`, `100GbE RoCE`, `256K` Context Parallel):**
+   - Beats live H200 `vLLM 0.34.0` APC (`4.77×`), `SGLang 1.0.0` Radix (`4.29×`), and CacheBlend-15% on LongBench (`N=111`, `40.70` vs `40.36` @ `2.10×` faster).
+   - Zero-fork `DAGKVvLLMConnector` CoW Bridge (`100%` EM at `5.11×–6.88×`), `DAGKVSGLangRadixAdapter` (`32.95 GB/s`), Split-KV Triton DeepSeek MLA (`14.59×`, `8.89×` KV compression), `256K` dual-GPU `ContextParallelAdjointEngine`, and live 2-node `100GbE RoCE` RDMA (`10.44 GB/s`).
 
-## Try `v0.9.0` in 30 Seconds
+## Try `dag-kv` in 30 Seconds
 
 ```bash
 pip install -U dag-kv
@@ -23,26 +22,14 @@ dag-kv info
 ```
 
 ```python
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from dag_kv import patch_hf_model
+from dag_kv import DAGKVModelWrapper
 
-model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-3B-Instruct")
-tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-3B-Instruct")
+dag = DAGKVModelWrapper.from_pretrained("Qwen/Qwen2.5-3B-Instruct", quantization="k8v4")
+doc_a = dag.prefill_chunk("### FILE: db.py\nPrimary datastore: PostgreSQL 16 on port 5432.\n")
+doc_b = dag.prefill_chunk("### FILE: auth.py\nAuth uses RS256 JWT tokens signed by kms-prod-09.\n")
 
-dag_model = patch_hf_model(model, tokenizer, quantization="k8v4")
-doc_a = dag_model.prefill_chunk("Service A: ...")
-doc_b = dag_model.prefill_chunk("Service B: ...")
-
-# 100% KV reuse in ANY order!
-print(dag_model.generate([doc_b, doc_a], prompt_suffix="How do A and B interact?"))
+# 100% KV reuse in ANY order:
+print(dag.generate([doc_b, doc_a], prompt_suffix="\nQuestion: Which database and port are used?\nAnswer:"))
 ```
 
----
-
-## Carried-Forward H200 / Blackwell Highlights (`v0.7.0–v0.8.0`)
-
-- **Split-KV Triton Absorbed MLA Prefill (`H200`):** **`14.59×` (`4K`) → `5.72×` (`16K`) → `2.35×` (`64K`)** on 27L `DeepSeek-V2-Lite` (`8.89×` native KV compression).
-- **Live 3-Way H200 Head-to-Head:** Beats live `vLLM 0.34.0` APC (**`4.77×` / `4.00×`**) and `SGLang 1.0.0` Radix (**`4.29×` / `3.42×`**) on `Qwen2.5-14B` (`3/3 EM`), and beats **CacheBlend-15%** on LongBench (`N=111`, `40.70` vs `40.36` @ **`2.10×` lower TTFT**).
-- **`Qwen2.5-32B-Instruct` & `100GbE RoCE` RDMA:** `10.03×` (`8.4K`) / `7.00×` (`33.8K`) in FP8, `242.0 tok/s` lossless spec decode, **`10.44 GB/s` (`83.50 Gbps`)** raw H200 → Blackwell transfer, and **`5.99×` warm / `3.58×` cold** disaggregated serving (`39.72 Gbps`).
-
-Repo: https://github.com/kaushalnandaniya/dag-kv | Paper: `paper/dag_kv_arxiv_preprint.pdf`
+Repo: https://github.com/kaushalnandaniya/dag-kv | Docs: https://kaushalnandaniya.github.io/dag-kv/ | Paper: `paper/dag_kv_arxiv_preprint.pdf`

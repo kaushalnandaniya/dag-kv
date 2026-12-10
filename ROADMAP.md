@@ -65,7 +65,7 @@ DAG-KV aims to make **position-decoupled, order-invariant KV caching** a standar
 - [x] **Live 2-Node 100GbE RoCE Direct RDMA (`NCCLRDMAKVStore` + `BinaryStreamKVStore`):** Benchmarked live over physical Broadcom Thor `100 Gb/s` RoCE NICs (`bnxt_re0`, GID 0) from Hopper H200 (`gpunode2`) → Blackwell RTX PRO 6000 (`gpunode1`): **`10.44 GB/s` (`83.50 Gbps`, `91.8%` of `91.0 Gbps` `ib_write_bw` ceiling, `107×` faster than HTTP, bit-exact checksum verified)**
 - [x] **Real `DeepSeek-V2-Lite-Chat` Absorbed MLA Engine (`DeepSeekMLADAGKVEngine`):** Full end-to-end absorbed-weight `W_UK`/`W_UV` MLA engine with isometric interleaved-to-half RoPE permutation, Triton MLA decode, and **Latent-Space Query-Guided CoW MLA Bridge Repair** — **`8.89×` native KV compression**, **`3/3 (100%)` EM** on permuted 6-doc RAG (vs `1/3` isolated `0%`), and **`8.48×` faster prefill at `32.0K`** (`199.8 ms` vs `1,695.1 ms`)
 - [x] **32B-Class Single-H200 Scaling (`Qwen/Qwen2.5-32B-Instruct`, 64 GB FP16):** Native FP8 reaches **`10.03×` (`8.4K`)**, **`8.09×` (`17.0K`)**, and **`7.00×` (`33.8K`: `963.7 ms` vs `6,741.3 ms`)** with `3/3 (100%)` EM on every context length, plus **`242.0 tok/s` (`6.50×`, `40` accepted draft tokens, 100% lossless)** Prompt-Lookup speculative decoding
-- [x] **Cameral-Ready → Camera-Ready arXiv LaTeX Preprint & Launch Kit:** Compiled 10-page arXiv PDF (`paper/dag_kv_arxiv_preprint.pdf`), upload-ready tarball (`paper/dag_kv_arxiv.tar.gz`), refreshed ReportLab PDF (`paper/dag_kv_paper.pdf`), `CHANGELOG.md`, `docs/launch_post.md`, and Hugging Face Spaces `demo/requirements.txt`
+- [x] **Camera-Ready arXiv LaTeX Preprint & Launch Kit:** Compiled 10-page arXiv PDF (`paper/dag_kv_arxiv_preprint.pdf`), upload-ready tarball (`paper/dag_kv_arxiv.tar.gz`), refreshed ReportLab PDF (`paper/dag_kv_paper.pdf`), `CHANGELOG.md`, `docs/launch_post.md`, and Hugging Face Spaces `demo/requirements.txt`
 
 ---
 
@@ -82,6 +82,13 @@ DAG-KV aims to make **position-decoupled, order-invariant KV caching** a standar
 - [x] **128K–256K+ Ultra-Long Ring / Context-Parallel Adjoint Attention (`ContextParallelAdjointEngine`):** Dynamic `eff_bias` Triton K8V4/FP16 LSE-exact distributed attention with CUDA-event stream overlap and `4.06 KB/layer` merge payload — scaling `36L` `Qwen2.5-3B` up to `262,144` tokens on dual `11 GB` RTX 2080 Ti (`1.82 GB/GPU`, `5.07×` less than FP16 which OOMs at `128K+`, `1.81×` @ `128K`, `1.51×` @ `256K`, `max_diff = 8e-6`)
 - [x] **Zero-Fork SGLang RadixAttention & HiCache Permuted Adapter (`DAGKVSGLangRadixAdapter`):** Sub-tree segment matching + GPU `R(-src)`/`R(+dst)` alignment for `MHATokenToKVPool` (`32.95 GB/s` @ 16K) and DeepSeek `MLATokenToKVPool` (`31.74 GB/s` @ 32K, `0.0` `c_kv` latent drift)
 - [x] **v0.8.x Ergonomics & Polish:** `patch_hf_model(..., device=..., dtype=...)` kwargs, Gradio 5/6 compatibility in `demo/app.py`, grouped weekly Dependabot PRs, and `tests/test_v09_flagship.py`
+
+---
+
+## Shipped — `v0.10.0` / `v0.10.1` (Frontier `Qwen4-35B-A3B` Hybrid DeltaNet + QSA MoE, Lazy LRU Spill & Launch Polish)
+- [x] **Hybrid Gated-DeltaNet + Full/QSA Attention Engine (`HybridDeltaNetDAGKVEngine`):** Exact WY/UT associative affine operators `(M_c, Delta_c)` across 30 linear layers + Partial Adjoint RoPE & bit-exact QSA indexer re-compression across 10 sparse-attention layers + 1-indexed PLE state restoration + Selective Conflict Replay — live-verified on **`Qwen/Qwen4-35B-A3B-FP8`** (H200 NVL: **`24/24 (100%)`** chaos orders @ **`4.23×`** TTFT / **`1.66×`** E2E; **`4/4 (100%, 0 stale leaks)`** live AST edit @ **`13.13×`** TTFT / **`2.24×`** E2E; **`13.06×–13.48×`** pure-associative TTFT)
+- [x] **Lazy Auto-Spill on LRU Eviction & Conflict-Aware Temporal Override Resolution:** `DiskKVCache(lazy_spill=True)` with `protected_chunks` cold-reload pinning + domain-agnostic `detect_conflicting_override_chunks` & smooth structural bridge floors across `DAGKVEngine`, `ShardedDAGKVEngine`, and `DAGKVvLLMConnector`
+- [x] **End-User Launch Polish (`v0.10.1`):** Auto-BF16 on `sm_80+` GPUs and `Qwen4MoeForConditionalGeneration` routing in `AutoDAGKVEngine.from_pretrained` / `DAGKVModelWrapper.from_pretrained`, multi-GPU `ShardedDAGKVEngine` kwarg filtering, CLI `--bridge-strategy` + `lazy_spill=True` + hybrid guard, and refreshed launch README & docs
 
 ---
 
