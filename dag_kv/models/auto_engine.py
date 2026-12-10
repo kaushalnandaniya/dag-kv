@@ -2,7 +2,7 @@
 
 from typing import Dict, Optional, Union
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer
 
 from .base_engine import DAGKVEngine
 from .deepseek_engine import DeepSeekDAGKVEngine
@@ -14,6 +14,59 @@ from .mistral_engine import MistralDAGKVEngine
 from .qwen2_dag_patch import Qwen2DAGKVEngine
 from .qwen3_engine import Qwen3DAGKVEngine
 from .sharded_engine import ShardedDAGKVEngine
+
+
+def _select_default_dtype(target_device: Union[str, torch.device]) -> torch.dtype:
+    """Selects BF16 on Ampere/Hopper/Blackwell GPUs (sm_80+), FP16 on Turing (sm_75), FP32 on CPU/MPS."""
+    dev_str = str(target_device)
+    if dev_str.startswith("cuda") and torch.cuda.is_available():
+        if torch.cuda.is_bf16_supported() and torch.cuda.get_device_capability(0)[0] >= 8:
+            return torch.bfloat16
+        return torch.float16
+    return torch.float32
+
+
+def _load_hf_model_and_tokenizer(
+    model_name_or_path: str,
+    target_device: Union[str, torch.device],
+    target_dtype: torch.dtype,
+    trust_remote_code: bool = False,
+):
+    """Loads standard CausalLM or frontier hybrid Qwen4MoeForConditionalGeneration cleanly."""
+    cfg = AutoConfig.from_pretrained(model_name_or_path, trust_remote_code=trust_remote_code)
+    model_type = getattr(cfg, "model_type", "").lower()
+    is_qwen4 = model_type in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp")
+
+    tok = AutoTokenizer.from_pretrained(
+        model_name_or_path,
+        trust_remote_code=trust_remote_code or is_qwen4,
+    )
+    dev_map = target_device if str(target_device) != "cpu" else None
+
+    if is_qwen4:
+        import transformers
+        q4_cls = getattr(transformers, "Qwen4MoeForConditionalGeneration", None)
+        if q4_cls is not None:
+            model = q4_cls.from_pretrained(
+                model_name_or_path,
+                dtype=target_dtype,
+                device_map=dev_map,
+            )
+            if str(target_device) == "cpu":
+                model = model.to("cpu")
+            model.eval()
+            return model, tok
+
+    model = AutoModelForCausalLM.from_pretrained(
+        model_name_or_path,
+        dtype=target_dtype,
+        device_map=dev_map,
+        trust_remote_code=trust_remote_code,
+    )
+    if str(target_device) == "cpu":
+        model = model.to("cpu")
+    model.eval()
+    return model, tok
 
 
 class AutoDAGKVEngine:
@@ -64,8 +117,12 @@ class AutoDAGKVEngine:
                     mla_kwargs["max_blocks"] = kwargs["max_num_blocks"]
                 return DeepSeekMLADAGKVEngine(model=model, tokenizer=tokenizer, **mla_kwargs)
 
-        # Normalize `max_blocks` alias -> `max_num_blocks` for all standard/sharded DAGKVEngines
-        eng_kwargs = dict(kwargs)
+        # Normalize `max_blocks` alias -> `max_num_blocks` and drop hybrid-only kwargs for Transformer engines
+        eng_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k not in ("store_state_on_cpu", "enable_conflict_replay", "conflict_max_replay_tokens")
+        }
         if "max_blocks" in eng_kwargs and "max_num_blocks" not in eng_kwargs:
             eng_kwargs["max_num_blocks"] = eng_kwargs.pop("max_blocks")
 
@@ -73,7 +130,25 @@ class AutoDAGKVEngine:
         try:
             layer_devs = {next(l.parameters()).device for l in model.model.layers}
             if len(layer_devs) > 1:
-                return ShardedDAGKVEngine(model=model, tokenizer=tokenizer, **eng_kwargs)
+                sc = eng_kwargs.get("shard_config")
+                sharded_allowed = {
+                    "max_num_blocks",
+                    "block_size",
+                    "quantization",
+                    "bridge_top_k",
+                    "bridge_strategy",
+                    "pyramid_prune_ratio",
+                    "dtype",
+                    "enable_lru",
+                }
+                sh_kwargs = {k: v for k, v in eng_kwargs.items() if k in sharded_allowed}
+                if sc is not None:
+                    sh_kwargs.setdefault("max_num_blocks", sc.max_num_blocks)
+                    sh_kwargs.setdefault("block_size", sc.block_size)
+                    sh_kwargs.setdefault("quantization", sc.quantization.value)
+                    sh_kwargs.setdefault("bridge_top_k", sc.bridge_top_k)
+                    sh_kwargs.setdefault("dtype", sc.dtype)
+                return ShardedDAGKVEngine(model=model, tokenizer=tokenizer, **sh_kwargs)
         except Exception:
             pass
 
@@ -98,11 +173,12 @@ class AutoDAGKVEngine:
         dtype: Optional[torch.dtype] = None,
         sharded: bool = False,
         max_memory: Optional[Dict] = None,
+        trust_remote_code: bool = False,
         **kwargs,
-    ) -> Union[DAGKVEngine, ShardedDAGKVEngine]:
+    ) -> Union[DAGKVEngine, ShardedDAGKVEngine, HybridDeltaNetDAGKVEngine]:
         """Loads model and tokenizer from Hugging Face and returns the appropriate DAGKVEngine."""
         if sharded or str(device) == "auto_sharded":
-            target_dtype = dtype or (torch.float16 if torch.cuda.is_available() else torch.float32)
+            target_dtype = dtype or _select_default_dtype("cuda:0" if torch.cuda.is_available() else "cpu")
             return ShardedDAGKVEngine.from_pretrained(
                 model_name_or_path=model_name_or_path,
                 dtype=target_dtype,
@@ -111,17 +187,14 @@ class AutoDAGKVEngine:
             )
 
         target_device = device or ("cuda:0" if torch.cuda.is_available() else "cpu")
-        target_dtype = dtype or (torch.float16 if str(target_device).startswith("cuda") else torch.float32)
+        target_dtype = dtype or _select_default_dtype(target_device)
 
-        tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
-        model = AutoModelForCausalLM.from_pretrained(
-            model_name_or_path,
-            dtype=target_dtype,
-            device_map=target_device if str(target_device) != "cpu" else None,
+        model, tokenizer = _load_hf_model_and_tokenizer(
+            model_name_or_path=model_name_or_path,
+            target_device=target_device,
+            target_dtype=target_dtype,
+            trust_remote_code=trust_remote_code,
         )
-        if str(target_device) == "cpu":
-            model = model.to("cpu")
-        model.eval()
 
         return cls.from_model(
             model=model,

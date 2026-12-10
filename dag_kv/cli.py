@@ -90,8 +90,10 @@ def cmd_serve(args):
             namespace=ns,
             max_disk_bytes=max_disk_bytes,
             remote_store=remote_store,
+            lazy_spill=True,
         )
-        engine.block_manager.disk_store = disk_store
+        if hasattr(engine, "block_manager") and engine.block_manager is not None:
+            engine.block_manager.disk_store = disk_store
 
     if not getattr(args, "continuous_batching", True):
         from dag_kv.server import DAGKVService, create_http_server
@@ -187,7 +189,13 @@ def main():
     )
     p_serve.add_argument("--max-blocks", type=int, default=2048, help="Maximum physical blocks in KV pool")
     p_serve.add_argument("--block-size", type=int, default=16, help="Tokens per physical block (8, 16, 32, 64)")
-    p_serve.add_argument("--bridge-strategy", type=str, default="submodular", choices=["submodular", "greedy", "adaptive"], help="Bridge token selection strategy")
+    p_serve.add_argument(
+        "--bridge-strategy",
+        type=str,
+        default="submodular",
+        choices=["submodular", "lse_hybrid", "greedy", "adaptive"],
+        help="Bridge token selection strategy ('submodular'/'lse_hybrid', 'greedy', 'adaptive')",
+    )
     p_serve.add_argument("--bridge-top-k", type=float, default=0.04, help="Bridge repair fraction (default 0.04 for submodular NMS)")
     p_serve.add_argument("--continuous-batching", action="store_true", default=True, help="Enable async continuous batching scheduler")
     p_serve.add_argument("--no-continuous-batching", dest="continuous_batching", action="store_false", help="Use synchronous ThreadingHTTPServer")
@@ -214,7 +222,12 @@ def main():
     p_mcp.add_argument("--quantization", type=str, default="k8v4", choices=["none", "fp8", "int8", "k8v4", "int4"])
     p_mcp.add_argument("--max-blocks", type=int, default=2048)
     p_mcp.add_argument("--block-size", type=int, default=16)
-    p_mcp.add_argument("--bridge-strategy", type=str, default="submodular", choices=["submodular", "greedy", "adaptive"])
+    p_mcp.add_argument(
+        "--bridge-strategy",
+        type=str,
+        default="submodular",
+        choices=["submodular", "lse_hybrid", "greedy", "adaptive"],
+    )
     p_mcp.add_argument("--bridge-top-k", type=float, default=0.04)
 
     args = parser.parse_args()
