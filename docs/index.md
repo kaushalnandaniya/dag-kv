@@ -29,3 +29,5 @@ Standard prefix caching (vLLM Automatic Prefix Caching, SGLang RadixAttention) c
 pip install dag-kv
 dag-kv info
 ```
+
+Try it live in your browser: **[DAG-KV Interactive Playground on Hugging Face Spaces](https://huggingface.co/spaces/kaushalnandaniya/dag-kv)** · **[arXiv Preprint PDF](https://github.com/kaushalnandaniya/dag-kv/blob/main/paper/dag_kv_arxiv_preprint.pdf)**

@@ -35,13 +35,13 @@
 \newcommand{\norm}[1]{\left\| #1 \right\|_2}
 \newcommand{\lse}{\operatorname{LSE}}
 
-\title{\textbf{DAG-KV: Position-Decoupled Graph KV Caching via Query-Side Adjoint RoPE, Decoupled MLA Latents, and LSE-Bounded Sparse Bridge Repair}}
+\title{\textbf{DAG-KV: Position-Decoupled Graph KV Caching via Query-Side Adjoint RoPE, Associative Linear-Attention Operators, and LSE-Bounded Sparse Bridge Repair}}
 
 \author{
   \textbf{Kaushal Dineshbhai Nandaniya}\\
   Department of Mathematics and Computing, DA-IICT\\
   \texttt{https://github.com/kaushalnandaniya/dag-kv}\\
-  \small PyPI: \texttt{pip install dag-kv} \quad | \quad Release v0.9.0
+  \small PyPI: \texttt{pip install dag-kv} \quad | \quad Release v0.10.1
 }
 \date{}
 
@@ -66,6 +66,7 @@ Evaluated across three NVIDIA GPU generations---dual Turing RTX 2080 Ti (\texttt
 On \textbf{H200 NVL}, DAG-KV beats both live production \textbf{\texttt{vllm 0.34.0} APC} and \textbf{\texttt{sglang 1.0.0} RadixAttention} by \textbf{$4.77\times$ / $4.29\times$} on \texttt{Qwen2.5-14B} 9.2K permuted RULER ($102.1$\,ms vs.\ $487.1$\,ms / $437.9$\,ms, $3/3$ EM) and \textbf{$4.00\times$ / $3.42\times$} at 18.5K ($292.2$\,ms vs.\ $1{,}168.9$\,ms / $1{,}000.4$\,ms), while matching or beating prefix caches on 18.5K same-order hits ($25.0$\,ms vs.\ $32.3$\,ms vLLM / $24.6$\,ms SGLang).
 Across $N=111$ real \textbf{LongBench} queries (\texttt{HotpotQA}, \texttt{2WikiMQA}, \texttt{MuSiQue}, \texttt{RepoBench-P} on 14B), DAG-KV ($4\%\to 1.5\%$ K8V4) surpasses a \textbf{CacheBlend-style HKVD $15\%$} baseline in macro accuracy ($40.70$ vs.\ $40.36$) at \textbf{$2.10\times$} lower TTFT ($88.3$\,ms vs.\ $185.7$\,ms; \textbf{$4.65\times$} vs.\ dense oracle).
 At $32\text{B}$ scale, \texttt{Qwen2.5-32B-Instruct} Native FP8 hits \textbf{$10.03\times$} ($8.4\text{K}$) and \textbf{$7.00\times$} ($33.8\text{K}$, $3/3$ EM) with \textbf{$242.0$\,tok/s ($6.50\times$, lossless)} speculative decoding; real \texttt{DeepSeek-V2-Lite-Chat} Absorbed MLA achieves \textbf{$8.89\times$} native KV compression, $3/3$ EM via Latent-Space Query-Guided Bridge Repair, and \textbf{$8.48\times$} TTFT speedup at $32\text{K}$; Blackwell 64K GQA-SplitKV finishes in \textbf{$33.27$\,ms} ($107\times$ MLA); and a live 2-node 100GbE RoCE RDMA (\texttt{bnxt\_re0}) fabric transfers KV pools from Hopper H200 to Blackwell at \textbf{$10.44$\,GB/s ($83.5$\,Gbps, $107\times$ vs.\ HTTP, bit-exact)}.
+Finally, we extend DAG-KV to frontier hybrid linear+sparse MoE architectures via exact WY/UT associative Gated-DeltaNet state operators $(M_c, \Delta_c)$, Partial Adjoint RoPE, bit-exact QSA indexer re-compression, and Selective Conflict Replay: on \texttt{Qwen/Qwen4-35B-A3B-FP8} (H200 NVL, $30$-item brutal multimodal suite with live Whisper ASR voice memos and contradictory overrides), DAG-KV achieves \textbf{$24/24$ ($100\%$)} accuracy across all $4$ chaos permutations (\textbf{$4.23\times$} TTFT, \textbf{$1.66\times$} E2E vs.\ dense; \textbf{$13.06\times$} pure-associative TTFT) and \textbf{$4/4$ ($100\%$, $0$ stale leaks)} on live AST code edits (\textbf{$13.13\times$} TTFT, \textbf{$2.24\times$} E2E, $0$ replayed tokens).
 \end{abstract}
 
 % ============================================================================
@@ -208,8 +209,39 @@ Subtracting $\mathbf{o}_i^{\mathrm{cached}}$ and applying the triangle inequalit
 \end{align*}
 \end{proof}
 
-\paragraph{Submodular Quality-Diversity Selection \& Pyramid Pruning.}
-Selecting bridge tokens purely by top-$k$ $\alpha_i$ clusters repairs tightly around adjacent punctuation or line headers. Instead, DAG-KV ranks tokens using a parallel 1D quality-diversity submodular objective via neighborhood non-maximum suppression (radius $r=2$, decay $\lambda = 0.45$) combined with chunk-boundary anchoring, repairing only $4.0\%$ of tokens in early layers and optionally pyramid-pruning to $1.5\%$ at mid-depth. Repaired KV entries are materialized exclusively into request-private \textbf{Copy-on-Write (CoW) shadow blocks} via \texttt{OffsetBlockTable}, preserving immutability of all $96\%\text{--}98.5\%$ untouched canonical blocks.
+\paragraph{Submodular Quality-Diversity Selection, Pyramid Pruning \& Conflict-Aware Override Resolution.}
+Selecting bridge tokens purely by top-$k$ $\alpha_i$ clusters repairs tightly around adjacent punctuation or line headers. Instead, DAG-KV ranks tokens using a parallel 1D quality-diversity submodular objective via neighborhood non-maximum suppression (radius $r=2$, decay $\lambda = 0.45$) combined with chunk-boundary anchoring, a smooth length-scaled structural floor, and domain-agnostic conflict-aware override escalation (\texttt{detect\_conflicting\_override\_chunks}), repairing only $4.0\%$ of tokens in early layers and optionally pyramid-pruning to $1.5\%$ at mid-depth. Repaired KV entries are materialized exclusively into request-private \textbf{Copy-on-Write (CoW) shadow blocks} via \texttt{OffsetBlockTable}, preserving immutability of all $96\%\text{--}98.5\%$ untouched canonical blocks.
+
+\subsection{Exact Associative State Operators for Hybrid Gated-DeltaNet + QSA Models}
+\label{sec:hybrid_deltanet}
+Frontier hybrid long-context MoE models such as \texttt{Qwen4-35B-A3B} \cite{qwen2026qwen4} interleave Gated DeltaNet linear-attention layers \cite{yang2025gateddeltanet} ($30$ of $40$ layers) with Qwen Sparse Attention (QSA) full-attention layers ($10$ layers), partial RoPE ($d_r = 64$ of $d = 256$), and Per-Layer N-gram Embeddings (PLE).
+Unlike softmax KV caches, linear-attention layers maintain a fixed-size recurrent matrix state $\mathbf{S}_t \in \mathbb{R}^{d_k \times d_v}$ per value head updated sequentially as
+\begin{equation}
+\label{eq:gdn_step}
+\mathbf{S}_t = e^{g_t}\bigl(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top\bigr)\mathbf{S}_{t-1} + \beta_t \mathbf{k}_t \mathbf{v}_t^\top,
+\end{equation}
+where $g_t \le 0$ is the log-space decay gate, $\beta_t \in (0,1)$ is the delta-rule write gate, and $\mathbf{k}_t$ is $\ell_2$-normalized. Storing only the final state $\mathbf{S}_{L_c}$ of an isolated chunk $c$ cannot compose chunks in arbitrary permutations because~\eqref{eq:gdn_step} is non-commutative and state-dependent.
+
+\begin{theorem}[Exact Associative Gated-DeltaNet Chunk Operator]
+\label{thm:gdn}
+For any canonical chunk $c$ of length $L_c$ with post-convolution streams $(\mathbf{K}_c, \mathbf{V}_c, \mathbf{g}_c, \boldsymbol{\beta}_c)$ partitioned into WY/UT sub-blocks of size $B_c=64$, there exists a unique affine operator $(\mathbf{M}_c, \boldsymbol{\Delta}_c) \in \mathbb{R}^{d_k \times d_k} \times \mathbb{R}^{d_k \times d_v}$ per head---computable once during isolated canonical prefill via lower-triangular UT solves---such that for \textbf{any} incoming prior state $\mathbf{S}_{\mathrm{prior}}$, the exact state after processing chunk $c$ satisfies:
+\begin{equation}
+\label{eq:gdn_op}
+\mathbf{S}_{\mathrm{after}} = \mathbf{M}_c \mathbf{S}_{\mathrm{prior}} + \boldsymbol{\Delta}_c.
+\end{equation}
+\end{theorem}
+
+\begin{proof}
+Each token step~\eqref{eq:gdn_step} is an affine map $\mathcal{T}_t(\mathbf{S}) = \mathbf{A}_t \mathbf{S} + \mathbf{B}_t$ with $\mathbf{A}_t = e^{g_t}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$ and $\mathbf{B}_t = \beta_t \mathbf{k}_t \mathbf{v}_t^\top$. Within each WY/UT sub-block $i$ with cumulative decay $\gamma_{i,\tau} = \sum_{u \le \tau} g_{i,u}$ and strictly lower-triangular Gram system $\mathbf{L}_i$ ($\mathbf{L}_{i,\tau,u} = \beta_{i,\tau} e^{\gamma_{i,\tau} - \gamma_{i,u}} \mathbf{k}_{i,\tau}^\top \mathbf{k}_{i,u}$ for $u < \tau$, unit diagonal), solving $\mathbf{L}_i \mathbf{U}_i = \boldsymbol{\beta}_i \odot \mathbf{V}_i$ and $\mathbf{L}_i \mathbf{W}_i = (\boldsymbol{\beta}_i e^{\boldsymbol{\gamma}_i}) \odot \mathbf{K}_i$ collapses the $B_c$ sequential updates into one block affine transition:
+\[
+\mathbf{A}_i^{\mathrm{blk}} = e^{\gamma_{i,B_c}}\mathbf{I} - \tilde{\mathbf{K}}_i^\top \mathbf{W}_i,
+\qquad
+\mathbf{B}_i^{\mathrm{blk}} = \tilde{\mathbf{K}}_i^\top \mathbf{U}_i,
+\]
+where $\tilde{\mathbf{K}}_{i,\tau} = e^{\gamma_{i,B_c} - \gamma_{i,\tau}} \mathbf{k}_{i,\tau}$. Composing sub-blocks via $\mathbf{M} \leftarrow \mathbf{A}_i^{\mathrm{blk}}\mathbf{M}$ and $\boldsymbol{\Delta} \leftarrow \mathbf{A}_i^{\mathrm{blk}}\boldsymbol{\Delta} + \mathbf{B}_i^{\mathrm{blk}}$ yields the exact chunk operator $(\mathbf{M}_c, \boldsymbol{\Delta}_c)$ matching token-by-token recurrence to floating-point precision ($\max|\Delta| < 10^{-4}$ across arbitrary non-aligned chunk lengths).
+\end{proof}
+
+At query time, \texttt{HybridDeltaNetDAGKVEngine} composes \emph{any} permutation of $K$ cached chunks across all $30$ Gated-DeltaNet layers using only $K$ tiny $(128\times 128)$ matrix multiplies per head ($<2$\,ms total), shifts only the $d_r=64$ rotary subspace on the $10$ QSA full-attention layers via Partial Adjoint RoPE (leaving the $192$-dim NoPE subspace bit-identical), reconstructs exact compressed QSA indexer groups and tails at global group boundaries, and restores 1-indexed PLE short-conv and $n$-gram token states. When contradictory temporal overrides are detected across query-relevant chunks, optional \textbf{Selective Conflict Replay} replays \emph{only} the superseding chunk(s) ($\sim 2.6\%$ of a $9.6\text{K}$ prompt) conditioned on the associative-stitched state and composes all remaining chunks via cached $(\mathbf{M}_c, \boldsymbol{\Delta}_c)$ operators.
 
 % ============================================================================
 \section{Systems Architecture}
@@ -248,8 +280,8 @@ To integrate cleanly into existing serving infrastructure without maintaining an
 \subsection{Experimental Setup}
 We evaluate DAG-KV across three NVIDIA GPU generations:
 (1) a dual-GPU Turing workstation with \textbf{2$\times$ NVIDIA RTX 2080 Ti} ($11$\,GB GDDR6 each, \texttt{sm\_75}, PyTorch 2.5.1, Triton 3.1.0, live \texttt{vllm 0.6.6.post1}); and
-(2) a multi-node Slurm HPC cluster (\texttt{daihpc}) equipped with \textbf{NVIDIA H200 NVL} ($141$\,GB HBM3e, Hopper \texttt{sm\_90}) and \textbf{NVIDIA RTX PRO 6000 Blackwell Server Edition} ($96$\,GB GDDR7, \texttt{sm\_120}) connected via a $0.21$\,ms private cluster interconnect (\texttt{192.168.10.0/24}), running CUDA 13.0, PyTorch 2.12, Triton 3.7.0, and live \texttt{vllm 0.34.0}.
-We test real pretrained weights across \texttt{Qwen/Qwen2.5-3B-Instruct}, \texttt{meta-llama/Llama-3.2-3B-Instruct}, \texttt{Qwen/Qwen2.5-7B-Instruct}, and \texttt{Qwen/Qwen2.5-14B-Instruct} (FP16, Native FP8, and K8V4) up to $36.8\text{K}\text{--}64\text{K}$ tokens.
+(2) an institutional multi-node Slurm GPU cluster equipped with \textbf{NVIDIA H200 NVL} ($141$\,GB HBM3e, Hopper \texttt{sm\_90}) and \textbf{NVIDIA RTX PRO 6000 Blackwell Server Edition} ($96$\,GB GDDR7, \texttt{sm\_120}) connected via a $0.21$\,ms private cluster interconnect and $100$\,GbE RoCE RDMA, running CUDA 13.0, PyTorch 2.12--2.14, Triton 3.7--3.8, \texttt{transformers 5.27.0}, and live \texttt{vllm 0.34.0}.
+We test real pretrained weights across \texttt{Qwen/Qwen2.5-3B/7B/14B/32B-Instruct}, \texttt{meta-llama/Llama-3.2-3B-Instruct}, \texttt{DeepSeek-V2-Lite-Chat}, and \texttt{Qwen/Qwen4-35B-A3B-FP8} up to $36.8\text{K}\text{--}64\text{K}$ tokens (and $256\text{K}$ context-parallel kernels).
 
 \subsection{Head-to-Head vs.\ Real vLLM Automatic Prefix Caching}
 We run \texttt{vllm 0.6.6.post1} (\texttt{enable\_prefix\_caching=True}, FP16, CUDA Graphs enabled, XFormers backend) and DAG-KV (K8V4, \texttt{lse\_hybrid} 4\% repair, CUDA Graphs enabled) in isolated subprocesses on the same RTX 2080 Ti and identical \texttt{Qwen/Qwen2.5-3B-Instruct} weights across three workloads:
@@ -334,7 +366,7 @@ Key observations from Table~\ref{tab:micro} and Figure~\ref{fig:overview}:
 \end{itemize}
 
 \subsection{Flagship Hopper H200 (141\,GB), Blackwell RTX PRO 6000, Live 3-Way Serving \& 100GbE RoCE RDMA}
-To validate scaling on modern datacenter silicon against state-of-the-art serving engines, we benchmark DAG-KV head-to-head against both live production \textbf{\texttt{vllm 0.34.0} APC} and \textbf{\texttt{sglang 1.0.0} RadixAttention} (with FlashAttention-3, FlashInfer, and prefill CUDA graphs) on NVIDIA H200 NVL ($141$\,GB, \texttt{sm\_90}), evaluate $N=111$ real \textbf{LongBench} queries \cite{bai2024longbench} against a \textbf{CacheBlend-style HKVD $15\%$} baseline \cite{yao2025cacheblend}, scale to \texttt{Qwen2.5-32B-Instruct} ($64$\,GB FP16) and real \texttt{DeepSeek-V2-Lite-Chat} Absorbed MLA, verify native \texttt{vllm 0.34.0} \texttt{KVConnectorBase\_V1} and \texttt{vllm.v1.attention.backend} registration ($\max|\Delta_{\mathrm{kv}}|=0.0$, $\max|\Delta_{\mathrm{attn}}|=4.88\times 10^{-4}$), and profile a live 2-node \textbf{100GbE RoCE RDMA} (\texttt{bnxt\_re0}) fabric transferring quantized KV blocks directly from Hopper H200 (\texttt{gpunode2}) into Blackwell RTX PRO 6000 (\texttt{gpunode1}).
+To validate scaling on modern datacenter silicon against state-of-the-art serving engines, we benchmark DAG-KV head-to-head against both live production \textbf{\texttt{vllm 0.34.0} APC} and \textbf{\texttt{sglang 1.0.0} RadixAttention} (with FlashAttention-3, FlashInfer, and prefill CUDA graphs) on NVIDIA H200 NVL ($141$\,GB, \texttt{sm\_90}), evaluate $N=111$ real \textbf{LongBench} queries \cite{bai2024longbench} against a \textbf{CacheBlend-style HKVD $15\%$} baseline \cite{yao2025cacheblend}, scale to \texttt{Qwen2.5-32B-Instruct} ($64$\,GB FP16) and real \texttt{DeepSeek-V2-Lite-Chat} Absorbed MLA, verify native \texttt{vllm 0.34.0} \texttt{KVConnectorBase\_V1} and \texttt{vllm.v1.attention.backend} registration ($\max|\Delta_{\mathrm{kv}}|=0.0$, $\max|\Delta_{\mathrm{attn}}|=4.88\times 10^{-4}$), and profile a live 2-node \textbf{100GbE RoCE RDMA} (\texttt{bnxt\_re0}) fabric transferring quantized KV blocks directly from Hopper H200 (Node~A) into Blackwell RTX PRO 6000 (Node~B).
 
 \begin{table}[t]
 \centering
@@ -410,12 +442,12 @@ To validate end-to-end production serving across fused MLA prefill kernels, unmo
   \item \textbf{Fused Split-KV Triton Absorbed MLA Prefill:} \texttt{triton\_adjoint\_mla\_prefill\_attention} reuses the single compressed $c_{KV}$ SRAM tile for both key-score GEMM and value projection ($2\times$ lower HBM traffic) with Split-KV online LSE reduction ($S\in\{1,4,8\}$). Across $27$ \texttt{DeepSeek-V2-Lite} layers ($H=16, D_c=512, D_r=64, Q=32$) on H200, it cuts prefill kernel latency from $58.21 \to \mathbf{3.99}$\,ms (\textbf{$14.59\times$} at $4\text{K}$), $59.80 \to \mathbf{6.35}$\,ms (\textbf{$9.42\times$} at $8\text{K}$), $64.12 \to \mathbf{11.21}$\,ms (\textbf{$5.72\times$} at $16\text{K}$), $77.61 \to \mathbf{21.48}$\,ms (\textbf{$3.61\times$} at $32\text{K}$), and $97.22 \to \mathbf{41.40}$\,ms (\textbf{$2.35\times$} at $64\text{K}$) within $\max|\Delta|\le 1.5\times 10^{-5}$. Paired with vectorized boundary-sink + z-normalized Latent-Space CoW Bridge Repair, \texttt{DeepSeek-V2-Lite-Chat} achieves $1.66\times\text{--}10.86\times$ E2E prefill speedup ($4\text{K}\text{--}32\text{K}$) at $8.89\times$ KV compression (noting that on $4\text{K}$-base-context \texttt{DeepSeek-V2-Lite}, Dense HF itself fails beyond $8\text{K}$ on synthetic multi-passkey inputs).
   \item \textbf{Live Zero-Fork \texttt{vLLM 0.34.0} v1 Segment Cache:} Upgrading \texttt{DAGKVvLLMConnector} with \texttt{DAGKVSegmentOp}, \texttt{transformers 5.x} \texttt{rope\_parameters} detection, GPU-resident canonical segment caching, and RFC~\#42082 \texttt{4D [B, KVH, BS, 2D]} layout support enables unmodified \texttt{vllm.LLM} to transition from $0\%$ to \textbf{$100\%$ permuted segment reuse} (Layer-0 $K$ diff $0.0156$, $V$ diff $0.0$), cutting \texttt{Qwen2.5-14B} TTFT by \textbf{$6.08\times$} ($4\text{K}$: $30.77$ vs.\ $187.23$\,ms), \textbf{$10.90\times$} ($8\text{K}$: $36.72$ vs.\ $400.36$\,ms), and \textbf{$18.00\times$} ($16\text{K}$: $50.27$ vs.\ $904.68$\,ms), and \texttt{Qwen2.5-3B} TTFT by $2.42\times\text{--}8.63\times$. Because unpatched vLLM v1 computes $0\%$ selective mid-chunk bridge tokens, pure zero-recompute stitching exhibits Layers~1--47 drift ($1/3$ EM on synthetic needles), underscoring the necessity of CoW Bridge Repair.
   \item \textbf{16K Multi-Tenant Poisson Serving QPS ($1\text{--}8$\,req/s):} Serving $24$ concurrent $16.4\text{K}$-token permuted 8-document requests per arrival rate on \texttt{Qwen2.5-14B} (H200), both stock \texttt{vLLM 0.34.0 APC} ($1.00$\,req/s saturation, P99 TTFT $21.24$\,s at $8$\,QPS) and \texttt{SGLang 1.0.0 Radix} ($0.97$\,req/s, P99 $22.04$\,s) hit $0\%$ doc reuse. \textbf{DAG-KV (\texttt{K8V4} + LSE Bridge)} reaches \textbf{$1.84$\,req/s ($100\%$ EM)} with $2.24\times\text{--}4.29\times$ lower P50 TTFT and $2.08\times\text{--}3.98\times$ lower P99 TTFT ($10.23$\,s at $8$\,QPS), while \textbf{vLLM + \texttt{DAGKVConnector}} achieves \textbf{$6.62$\,req/s} and \textbf{$1.06$\,s P99 TTFT ($20.0\times$ lower)}.
-  \item \textbf{End-to-End 2-Node \texttt{100GbE RoCE} Disaggregated Prefill $\to$ Decode:} \texttt{DisaggregatedRDMAWorker} ships $337.68$\,MB of quantized \texttt{K8V4} chunks ($18.5\text{K}$ tokens, \texttt{Qwen2.5-3B}) + Layer-1 $Q_1$/LSE probes from H200 (\texttt{gpunode2}) over \texttt{bnxt\_re0} ($66.41$\,ms, $39.72$\,Gbps) to Blackwell (\texttt{gpunode1}), serving permuted queries with \emph{zero local prefill} in \textbf{$98.86$\,ms warm ($5.99\times$)} and \textbf{$165.28$\,ms cold ($3.58\times$)} vs.\ Blackwell dense prefill ($592.34$\,ms, $2/3$ EM).
+  \item \textbf{End-to-End 2-Node \texttt{100GbE RoCE} Disaggregated Prefill $\to$ Decode:} \texttt{DisaggregatedRDMAWorker} ships $337.68$\,MB of quantized \texttt{K8V4} chunks ($18.5\text{K}$ tokens, \texttt{Qwen2.5-3B}) + Layer-1 $Q_1$/LSE probes from H200 (Node~A) over \texttt{bnxt\_re0} ($66.41$\,ms, $39.72$\,Gbps) to Blackwell (Node~B), serving permuted queries with \emph{zero local prefill} in \textbf{$98.86$\,ms warm ($5.99\times$)} and \textbf{$165.28$\,ms cold ($3.58\times$)} vs.\ Blackwell dense prefill ($592.34$\,ms, $2/3$ EM).
 \end{enumerate}
 
 \begin{table}[t]
 \centering
-\caption{DAG-KV v0.8.0 production systems benchmarks on NVIDIA H200 NVL ($141$\,GB, \texttt{sm\_90}) and 2-node 100GbE RoCE RDMA (\texttt{gpunode2} H200 $\to$ \texttt{gpunode1} Blackwell).}
+\caption{DAG-KV v0.8.0 production systems benchmarks on NVIDIA H200 NVL ($141$\,GB, \texttt{sm\_90}) and 2-node 100GbE RoCE RDMA (Node~A H200 $\to$ Node~B Blackwell).}
 \label{tab:v08_systems}
 \footnotesize
 \resizebox{\columnwidth}{!}{%
@@ -475,6 +507,45 @@ Zero-Fork SGLang Radix (MHA 16K / MLA 32K) & 0\% Permuted Hit & \textbf{26.55\,m
 \label{fig:v09_flagship}
 \end{figure}
 
+\subsection{Frontier Hybrid MoE (\texttt{Qwen4-35B-A3B-FP8}) \& Brutal Multimodal Stress Suite (v0.10)}
+\label{sec:v10_qwen4}
+To stress-test DAG-KV under hostile real-world agentic conditions rather than clean synthetic templates, we construct a $30$-item multimodal workspace combining $20$ real repository source files ($2{,}200$\,chars/file), $2$ production service modules (\texttt{gateway\_router.py}, \texttt{billing\_ledger.py}), $5$ multi-speaker spoken incident voice memos synthesized via neural TTS, degraded with $22$\,dB ambient noise, and transcribed live on GPU via \texttt{openai/whisper-tiny.en}---explicitly containing contradictory spoken overrides ($6140 \to 9743$, $2 \to 5$)---interleaved with Kubernetes OOMKilled tracebacks, Slack threads, and stale YAML configs ($\approx 9.3\text{K}\text{--}9.6\text{K}$ tokens, $34$ chunks).
+We evaluate \texttt{Qwen/Qwen4-35B-A3B-FP8} ($35\text{B}$ MoE / $3\text{B}$ active + $20\text{B}$ PLE n-gram table; $30$ Gated-DeltaNet + $10$ QSA layers; $89.02$\,GB peak VRAM on a single H200 NVL, dequantizing FP8 MoE blocks to BF16 while keeping the $20\text{B}$ PLE table in \texttt{FP8Embedding}) alongside \texttt{Qwen2.5-32B-Instruct} and \texttt{Qwen2.5-14B-Instruct} across $4$ adversarial chaos permutations (Trial~1, $6$ strict non-bullet facts/order = $24$ total) and live mid-file AST code edits plus a spliced fifth Whisper voice patch (Trial~2, $4$ updated facts with zero-stale-leak grading).
+
+\begin{table}[t]
+\centering
+\caption{Frontier \texttt{Qwen/Qwen4-35B-A3B-FP8} and cross-model brutal multimodal evaluation on a single \textbf{NVIDIA H200 NVL ($141$\,GB)}. Trial~1 tests $4$ adversarial permutations ($24$ facts); Trial~2 tests live AST edits + Whisper voice patch~\#5 ($4$ facts, $0$ stale leaks).}
+\label{tab:v10_qwen4}
+\footnotesize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Model / Mode (H200 NVL)} & \textbf{Trial 1 (4 Ord.)} & \textbf{Ord-1 TTFT} & \textbf{Trial 2} & \textbf{T2 TTFT} \\
+\midrule
+\texttt{Qwen4-35B-A3B} Dense BF16/FP8 & 6/6 (O1, O4) & 1,447.2\,ms & 4/4 (0 leak) & 1,420.6\,ms \\
+\texttt{Qwen4-35B-A3B} Pure Assoc ($0\%$ rep.) & 14/24 (6/6 O1,O4) & \textbf{110.8\,ms (13.1$\times$)} & \textbf{4/4 (0 leak)} & \textbf{105.4\,ms (13.5$\times$)} \\
+\textbf{\texttt{Qwen4-35B-A3B} Assoc + Replay} & \textbf{24/24 (100\%)} & \textbf{341.8\,ms (4.23$\times$)} & \textbf{4/4 (0 leak)} & \textbf{108.2\,ms (13.1$\times$)} \\
+\midrule
+\texttt{Qwen2.5-32B} (\texttt{K8V4}+Conflict Br.) & 20/24 (83.3\%) & 480.6\,ms (4.64$\times$) & 4/4 (0 leak) & 298.2\,ms (7.04$\times$) \\
+\texttt{Qwen2.5-14B} (\texttt{K8V4}+Conflict Br.) & 16/24 (66.7\%) & 333.9\,ms (4.11$\times$) & 3/4 (0 leak) & 233.7\,ms (5.51$\times$) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/dag_kv_v10_qwen4.png}
+\caption{DAG-KV v0.10 evaluation on NVIDIA H200 NVL ($141$\,GB): (A) \texttt{Qwen/Qwen4-35B-A3B-FP8} TTFT across Dense, Pure Associative ($0\%$ replay), and Selective Conflict Replay ($2.6\%$ / $0\%$ replay); (B) strict fact accuracy across $4$ multimodal chaos orders ($24$ facts) and Trial~2 live AST edits + Whisper voice~\#5 ($4$ facts) vs.\ \texttt{Qwen2.5-32B} and \texttt{Qwen2.5-14B}.}
+\label{fig:v10_qwen4}
+\end{figure}
+
+Table~\ref{tab:v10_qwen4} and Figure~\ref{fig:v10_qwen4} highlight two core systems insights:
+\begin{itemize}[leftmargin=1.3em,itemsep=2pt]
+  \item \textbf{Associative Operators vs.\ Selective Conflict Replay:} Pure associative Gated-DeltaNet stitching ($0\%$ chunk recomputation) achieves \textbf{$13.06\times$} TTFT speedup ($110.8$ vs.\ $1{,}447.2$\,ms, $6/6$) on interleaved order~1 and \textbf{$13.48\times$} ($105.4$ vs.\ $1{,}420.6$\,ms, $4/4$, character-identical to dense) on non-conflicting Trial~2 AST edits, yet degrades on adversarial out-of-order overrides (order~2: $2/6$, order~3: $0/6$). Enabling Selective Conflict Replay re-runs only $248$ conflicting tokens ($2.58\%$ of the $9{,}626$-token prompt) on Trial~1 and \textbf{$0$ tokens} on Trial~2 (zero false positives), achieving \textbf{$24/24$ ($100\%$)} + \textbf{$4/4$ ($100\%$, $0$ stale leaks)} at \textbf{$4.23\times\text{--}13.13\times$} TTFT speedup and \textbf{$1.66\times\text{--}2.24\times$} E2E speedup ($1{,}683.5$ vs.\ $2{,}787.0$\,ms on Trial~1; $1{,}057.3$ vs.\ $2{,}366.7$\,ms on Trial~2).
+  \item \textbf{Lazy Auto-Spill on LRU Eviction:} Under hostile tight-VRAM eviction thrash (constraining HBM below active corpus size across $10$ rotating queries), \texttt{DiskKVCache(lazy\_spill=True)} with \texttt{protected\_chunks} reload pinning eliminates eager prefill disk overhead while sustaining $0$ leaked physical blocks and $100\%$ lossless cold-reload fidelity.
+\end{itemize}
+
 % ============================================================================
 \section{Discussion and Limitations}
 \label{sec:limitations}
@@ -482,14 +553,14 @@ Zero-Fork SGLang Radix (MHA 16K / MLA 32K) & 0\% Permuted Hit & \textbf{26.55\,m
 \paragraph{Prefix-Hit Bypass Regime.}
 As Tables~\ref{tab:vllm_h2h} and~\ref{tab:h200_vllm} demonstrate, DAG-KV's Hybrid Prefix-Chain Bypass stores compact post-repair bridge-token KV deltas per leading chunk chain (pinning zero BlockManager pool blocks) and restores them via a single vectorized scatter in $<0.5$\,ms---matching C++ \texttt{vllm 0.6.6} within $2.1$\,ms on RTX 2080 Ti ($54.0$\,ms vs.\ $51.9$\,ms), beating \texttt{vllm 0.34.0} on H200 at $18.5\text{K}$ ($25.0$\,ms vs.\ $32.3$\,ms), and matching \texttt{sglang 1.0.0} within $0.47$\,ms ($24.6$\,ms).
 
-\paragraph{Hardware Scope.}
-While DAG-KV v0.9.0 is validated end-to-end across Turing (\texttt{sm\_75}), Hopper H200 (\texttt{sm\_90}), Blackwell RTX PRO 6000 (\texttt{sm\_120}), live \texttt{vllm 0.34.0} (\texttt{DAGKVConnector} + Selective CoW Bridge Repair), zero-fork \texttt{DAGKVSGLangRadixAdapter}, $256\text{K}$ dual-GPU Context Parallelism, $16\text{K}$ Poisson serving, $N=111$ LongBench vs.\ CacheBlend, $32\text{B}$ models, real \texttt{DeepSeek-V2-Lite} MLA, and live 2-node disaggregated 100GbE RoCE RDMA, physical Apple Silicon M-series Metal/MLX profiling and executing custom SRAM-side Adjoint FlashAttention kernels directly inside upstream vLLM/SGLang decode workers without HBM key re-rotation remain compelling directions for future work.
+\paragraph{Hardware \& Kernel Scope.}
+While DAG-KV v0.10.1 is validated end-to-end across Turing (\texttt{sm\_75}), Hopper H200 (\texttt{sm\_90}), Blackwell RTX PRO 6000 (\texttt{sm\_120}), frontier hybrid \texttt{Qwen/Qwen4-35B-A3B-FP8}, live \texttt{vllm 0.34.0} (\texttt{DAGKVConnector} + Selective CoW Bridge Repair), zero-fork \texttt{DAGKVSGLangRadixAdapter}, $256\text{K}$ dual-GPU Context Parallelism, $16\text{K}$ Poisson serving, $N=111$ LongBench vs.\ CacheBlend, $32\text{B}$ dense models, real \texttt{DeepSeek-V2-Lite} MLA, and live 2-node disaggregated 100GbE RoCE RDMA, our H200 \texttt{Qwen4} run used \texttt{transformers 5.27.0}'s reference PyTorch chunked Gated-DeltaNet path (without \texttt{flash-linear-attention} or \texttt{causal-conv1d} installed) for both Dense and DAG-KV; pairing \texttt{HybridDeltaNetDAGKVEngine} with fused \texttt{fla} kernels, physical Apple Silicon M-series MLX profiling, and native SRAM-side Adjoint FlashAttention dispatch inside upstream vLLM/SGLang decode workers remain compelling directions for future work.
 
 % ============================================================================
 \section{Conclusion}
 \label{sec:conclusion}
-DAG-KV generalizes LLM KV caching from fragile left-to-right prefix trees into a position-decoupled, AST-aware directed acyclic graph over immutable shared memory.
-By uniting Query-Side Adjoint RoPE for both standard GQA/MHA and compressed DeepSeek MLA latents, exact Layer-1 LSE drift bounds with submodular and zero-fork CoW bridge repair, $256\text{K}$ LSE-exact Context Parallelism, fused K8V4/Triton/CUDA-Graph execution, zero-fork vLLM and SGLang adapters, and a 4-tier cluster KV fabric, DAG-KV eliminates permutation and mid-file-edit latency cliffs up to $32\text{B}$ parameters and $256\text{K}$ context while preserving full generation fidelity.
+DAG-KV generalizes LLM KV caching from fragile left-to-right prefix trees into a position-decoupled, AST-aware directed acyclic graph over immutable shared memory spanning all three major modern LLM architectures: standard GQA/MHA Transformers, absorbed DeepSeek MLA, and hybrid Gated-DeltaNet + QSA MoE models.
+By uniting Query-Side Adjoint RoPE, exact WY/UT associative Gated-DeltaNet state operators with Selective Conflict Replay, exact Layer-1 LSE drift bounds with submodular and zero-fork CoW bridge repair, $256\text{K}$ LSE-exact Context Parallelism, fused K8V4/Triton/CUDA-Graph execution, lazy NVMe LRU auto-spill, and a 4-tier 100GbE RoCE cluster KV fabric, DAG-KV eliminates permutation and mid-file-edit latency cliffs up to $35\text{B}$ MoE / $32\text{B}$ dense parameters and $256\text{K}$ context while preserving full generation fidelity.
 
 \bibliographystyle{plain}
 \bibliography{references}
