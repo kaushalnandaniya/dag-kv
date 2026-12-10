@@ -34,6 +34,10 @@ DAG-KV stores document and AST-symbol KV blocks in a **100% read-only, zero-copy
 
 ## Latest News
 
+- **`v0.10.0` Released** ([Changelog](https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md) · [H200 Qwen4 Results](https://github.com/kaushalnandaniya/dag-kv/blob/main/benchmarks/h200_qwen4_35b_a3b_results.json)):
+  - **Frontier Hybrid Gated-DeltaNet + QSA MoE Engine (`HybridDeltaNetDAGKVEngine`):** First-class position-decoupled DAG caching for **`Qwen/Qwen4-35B-A3B-FP8`** (30 Gated-DeltaNet linear layers + 10 QSA sparse-attention layers + 20B PLE n-gram table + 256 routed experts / 3B active) via exact WY/UT associative state-transition operators `(M_c, Delta_c)` (`S = M_c @ S + Delta_c`), exact Partial Adjoint RoPE (`64/256`) + bit-exact QSA indexer re-compression, and Selective Conflict Replay (`2.6%` conflict tokens). Live on a single **NVIDIA H200 NVL (141 GB)** (`89.0 GB` peak VRAM), achieves **`24/24 (100%)`** across all 4 brutal multimodal chaos permutations (`9.6K` tok, **`4.23×`** TTFT / **`1.66×`** E2E vs Dense; **`13.06×`** pure-associative TTFT) and **`4/4 (100%, 0 stale leaks)`** on live AST edits + Whisper voice patch #5 (**`13.13×`** TTFT / **`2.24×`** E2E, `0` replayed tokens).
+  - **Lazy Auto-Spill on LRU Eviction & Lossless Protected Reload (`DiskKVCache(lazy_spill=True)`):** Eliminates eager NVMe write stalls during hot prefill, transparently spills evicted canonical `K8V4`/`FP8`/`INT4` chunks on LRU eviction, and reloads cold chunks with `protected_chunks` pinning so tight-VRAM thrash sustains `0` block leaks and `100%` factual accuracy.
+  - **Conflict-Aware Temporal Override Resolution & Smooth Structural Floor:** Domain-agnostic `detect_conflicting_override_chunks`, length-scaled structural bridge floor, and pyramid protection across `DAGKVEngine`, `ShardedDAGKVEngine`, and `DAGKVvLLMConnector` (with CUDA 13 cuDNN SDP fallback), validated on a 30-item brutal multimodal suite (22 real repo/service files + 5 live Whisper GPU ASR voice memos + K8s/Slack/YAML) on H200 (`Qwen4-35B-A3B-FP8`, `Qwen2.5-32B`, `Qwen2.5-14B`) and Dual RTX 2080 Ti.
 - **`v0.9.0` Released** ([Changelog](https://github.com/kaushalnandaniya/dag-kv/blob/main/CHANGELOG.md) · [Benchmarks](https://kaushalnandaniya.github.io/dag-kv/benchmarks/)):
   - **Selective Sparse CoW Bridge Repair inside Zero-Fork `DAGKVvLLMConnector`:** Recomputes only `~3.85%–3.99%` boundary/KV-norm/Query-IDF tokens across vLLM RFC `#42082` `4D` KV buffers with piecewise Llama-3 scaled RoPE (`_build_inv_freq`), lifting permuted `Qwen2.5-3B` 8-doc RULER from `0/3 → 3/3 (100% EM)` (`4K`, **`5.13×`** TTFT) and `1/3 → 3/3 (100% EM)` (`6K`, **`6.88×`** TTFT), plus **`3/3 (100% EM)`** at `5.11×–6.19×` on `Llama-3.2-3B`.
   - **128K–256K+ Ring / Context-Parallel Adjoint Attention (`ContextParallelAdjointEngine`):** Dynamic RoPE `eff_bias` (`return_lse=True`) + CUDA-event overlap scales 36-layer `Qwen2.5-3B` up to **`262,144` (`256K`) tokens** across dual `11 GB` RTX 2080 Ti GPUs (`1,818 MB/GPU`, `5.07×` less VRAM than FP16 which OOMs at `>=128K`), delivering **`1.81×` (`128K`: `74.06 ms`)** and **`1.51×` (`256K`: `136.91 ms`)** speedup over single-GPU K8V4 (`max_diff = 8e-6`, `4.06 KB/layer` merge payload).
@@ -111,7 +115,20 @@ dag-kv mcp --model Qwen/Qwen2.5-3B-Instruct --quantization k8v4
 
 ---
 
-## Headline Benchmarks (`v0.9.0` & `v0.8.0`)
+## Headline Benchmarks (`v0.10.0`, `v0.9.0` & `v0.8.0`)
+
+### `v0.10.0` Frontier `Qwen/Qwen4-35B-A3B-FP8` & Brutal Multimodal H200 Stress Suite
+
+Evaluated on a single **NVIDIA H200 NVL (141 GB)** on the same 30-item hostile multimodal corpus (20 real repo files + 2 service modules + 5 live noisy Whisper GPU ASR voice memos with contradictory overrides + K8s OOM tracebacks + Slack logs, `~9.3K–9.6K` tokens; see [`bench_qwen4_35b_a3b_h200.py`](https://github.com/kaushalnandaniya/dag-kv/blob/main/benchmarks/bench_qwen4_35b_a3b_h200.py) & [`bench_brutal_realworld_multimodal.py`](https://github.com/kaushalnandaniya/dag-kv/blob/main/benchmarks/bench_brutal_realworld_multimodal.py)):
+
+| Model (`NVIDIA H200 NVL 141 GB`) | Architecture / Mode | Trial 1 Chaos (`4` Orders) | Order-1 TTFT vs. Dense | Trial 2 (AST Edit + Voice #5) | Trial 2 TTFT vs. Dense |
+|---|---|---:|---:|---:|---:|
+| **`Qwen/Qwen4-35B-A3B-FP8`** | Hybrid 30 GDN + 10 QSA MoE (**Assoc + Selective Replay**, `2.6%` / `0%` rep.) | **`24/24 (100%)`** | **`341.8` vs `1,447.2 ms` (`4.23×`)** | **`4/4` (`0` stale)** | **`108.2` vs `1,420.6 ms` (`13.13×`)** |
+| **`Qwen/Qwen4-35B-A3B-FP8`** | Hybrid 30 GDN + 10 QSA MoE (Pure Assoc, `0%` chunk recompute) | `14/24` (`6/6` ord. 1 & 4; `2/6`, `0/6` ord. 2–3) | **`110.8` vs `1,447.2 ms` (`13.06×`)** | **`4/4` (`0` stale)** | **`105.4` vs `1,420.6 ms` (`13.48×`)** |
+| **`Qwen/Qwen2.5-32B-Instruct`** | Dense 32B GQA (`DAGKVEngine`, `K8V4` + Conflict Bridge) | `20/24 (83.3%)` | **`480.6` vs `2,227.7 ms` (`4.64×`)** | **`4/4` (`0` stale)** | **`298.2` vs `2,099.7 ms` (`7.04×`)** |
+| **`Qwen/Qwen2.5-14B-Instruct`** | Dense 14B GQA (`DAGKVEngine`, `K8V4` + Conflict Bridge) | `16/24 (66.7%)` | **`333.9` vs `1,373.9 ms` (`4.11×`)** | `3/4` (`0` stale) | **`233.7` vs `1,287.3 ms` (`5.51×`)** |
+
+> *Honest ablation:* Pure associative DeltaNet composition (`0%` chunk recomputation) delivers `13.06×`–`13.48×` TTFT speedups and exact `4/4` parity on non-conflicting AST edits, but degrades when contradictory overrides are shuffled out of order (`2/6`, `0/6`). Selective Conflict Replay re-runs only `248` conflicting tokens (`2.6%`) on Trial 1 and `0` tokens on Trial 2, restoring `24/24 (100%)` + `4/4 (100%)` with `1.66×`–`2.24×` faster E2E latency than Dense (`1,683.5` vs `2,787.0 ms`; `1,057.3` vs `2,366.7 ms`).
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/kaushalnandaniya/dag-kv/main/assets/dag_kv_v09_flagship.png" alt="DAG-KV v0.9.0 Flagship Benchmarks: Zero-Fork CoW Bridge Repair, 256K Context Parallelism & SGLang Adapter" width="96%" />
@@ -195,7 +212,7 @@ flowchart LR
 
 | Dimension | Supported Targets |
 |---|---|
-| **Model Families** | Qwen-2 / 2.5 / 3 (QK-Norm), Llama-2 / 3 / 3.2, DeepSeek-V2 / V3 / R1 (**Absorbed MLA** `DeepSeekMLADAGKVEngine`), Mistral / Mixtral (SWA), Gemma-2 (logit softcapping + alternating SWA) |
+| **Model Families** | **Qwen-4 (`Qwen4-35B-A3B` Hybrid Gated-DeltaNet + QSA MoE, `HybridDeltaNetDAGKVEngine`)**, Qwen-2 / 2.5 / 3 / 3.5 (QK-Norm), Llama-2 / 3 / 3.2, DeepSeek-V2 / V3 / R1 (**Absorbed MLA** `DeepSeekMLADAGKVEngine`), Mistral / Mixtral (SWA), Gemma-2 (logit softcapping + alternating SWA) |
 | **Hardware & Backends** | NVIDIA CUDA (`sm_75` Turing → `sm_90` Hopper → `sm_120` Blackwell, Triton JIT), AMD ROCm (Triton), Apple Silicon (`mlx_backend.py` + MPS), Host CPU (vectorized PyTorch fallback) |
 | **KV Compression** | `none` (FP16/BF16), Native `fp8` (`sm_89+`), `int8` (`1.97×`), **`k8v4`** (`2.53×`, default), `int4` (`3.05×`), Native Absorbed MLA (`8.89×`) |
 | **Parallelism & Serving** | Single-GPU, `128K–256K+` Ring / Context-Parallel (`ContextParallelAdjointEngine`), Megatron `TP=2`, Ping-Pong Pipeline, CUDA Graph Decode, Speculative Decoding, OpenAI SSE Server |
@@ -211,7 +228,7 @@ git clone https://github.com/kaushalnandaniya/dag-kv.git
 cd dag-kv
 pip install -e ".[dev]"
 ruff check dag_kv tests
-pytest -v tests/                     # Full GPU suite (123 tests)
+pytest -v tests/                     # Full GPU suite (136+ tests)
 CUDA_VISIBLE_DEVICES="" pytest -v    # CPU-only fallback suite (macOS / CI)
 ```
 
@@ -228,7 +245,7 @@ If you use DAG-KV in your research or serving stack, please cite our work (also 
   title   = {{DAG-KV: Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE and LSE-Bounded Sparse Bridge Repair}},
   author  = {Nandaniya, Kaushal Dineshbhai},
   year    = {2026},
-  version = {0.9.0},
+  version = {0.10.0},
   url     = {https://github.com/kaushalnandaniya/dag-kv}
 }
 ```

@@ -1,6 +1,6 @@
 """DAG-KV: Position-Decoupled Graph KV Cache with Query-Side Adjoint RoPE & LSE-Bounded Sparse Bridge Repair."""
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 from .chunkers.ast_chunker import ASTCodeChunker, ASTDeltaCache, DeltaSyncStats
 from .chunkers.document_chunker import MarkdownChunker, SlidingDocumentChunker
