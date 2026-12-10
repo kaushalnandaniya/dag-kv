@@ -897,7 +897,18 @@ class DAGKVvLLMConnector(_VLLMBase):  # type: ignore[misc]
                 if gqa > 1:
                     k_4d = k_4d.repeat_interleave(gqa, dim=1)
                     v_4d = v_4d.repeat_interleave(gqa, dim=1)
-                ao = F.scaled_dot_product_attention(q.to(compute_dt), k_4d, v_4d, attn_mask=causal)
+                q_c = q.to(compute_dt)
+                try:
+                    ao = F.scaled_dot_product_attention(q_c, k_4d, v_4d, attn_mask=causal)
+                except RuntimeError:
+                    # Fallback when host cuDNN SDP backend mismatches (e.g. CUDA 13 + small head_dim)
+                    scale = 1.0 / math.sqrt(hd)
+                    sc = torch.matmul(q_c.float(), k_4d.float().transpose(-1, -2)) * scale
+                    if causal.dtype == torch.bool:
+                        sc = sc.masked_fill(~causal, float("-inf"))
+                    else:
+                        sc = sc + causal.float()
+                    ao = torch.matmul(torch.softmax(sc, dim=-1), v_4d.float()).to(compute_dt)
                 ao_flat = ao.transpose(1, 2).contiguous().view(1, b_len, n_h * hd)
                 o_proj_out = sa.o_proj(ao_flat.squeeze(0) if hasattr(sa, "qkv_proj") else ao_flat)
                 if isinstance(o_proj_out, tuple):

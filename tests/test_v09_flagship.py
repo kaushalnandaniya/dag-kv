@@ -292,3 +292,216 @@ def test_patch_hf_model_accepts_optional_device_and_dtype_kwargs():
     wrapped = patch_hf_model(tiny_m, fake_tok, device="cpu", dtype=torch.float32, quantization="none", block_size=16)
     assert str(wrapped.shard_config.device) == "cpu"
     assert wrapped.shard_config.dtype == torch.float32
+
+
+def test_hybrid_query_guided_masks_prevent_chunk_starvation():
+    """Verifies Two-Tier Hybrid allocation guarantees >=1 floor token per chunk plus bounded surge."""
+    from dag_kv.core.lse_probe import allocate_hybrid_query_guided_masks
+
+    alphas = [torch.rand(64) * 0.4 for _ in range(12)]
+    rels = [torch.zeros(64) for _ in range(12)]
+    # Make chunk 3 & 7 strongly match the query, and chunk 0 try to spam rel across all 64 tokens
+    rels[0].fill_(0.8)
+    rels[3][10:30] = 1.0
+    rels[7][20:32] = 0.95
+
+    masks, scores = allocate_hybrid_query_guided_masks(alphas, rels, top_k_percent=0.08)
+    assert len(masks) == 12
+    assert all(int(m.sum().item()) >= 1 for m in masks), "Every chunk must retain structural anchor coverage"
+    assert int(masks[3][10:30].sum().item()) >= 10
+    assert int(masks[7][20:32].sum().item()) >= 6
+
+
+def test_auto_engine_accepts_max_blocks_alias_for_non_mla():
+    """Verifies `AutoDAGKVEngine.from_model(..., max_blocks=...)` normalizes to `max_num_blocks`."""
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    from dag_kv import AutoDAGKVEngine
+
+    cfg = Qwen2Config(
+        vocab_size=64, hidden_size=32, intermediate_size=64,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=128,
+    )
+    model = Qwen2ForCausalLM(cfg).eval()
+    fake_tok = SimpleNamespace(
+        eos_token_id=0, bos_token_id=0, pad_token_id=0,
+        encode=lambda s, add_special_tokens=False: [1, 2, 3, 4],
+        decode=lambda ids, skip_special_tokens=True: "ok",
+    )
+    eng = AutoDAGKVEngine.from_model(model, fake_tok, max_blocks=48, block_size=16, device="cpu", dtype=torch.float32)
+    assert eng.block_manager.max_num_blocks == 48
+
+
+def test_lazy_spill_eviction_preserves_metadata_and_protected_reload():
+    """Gap 1: verifies DiskKVCache(lazy_spill=True) spills quantized KV + full companion metadata on LRU eviction."""
+    from dag_kv.core.block_manager import BlockManager
+    from dag_kv.core.sink_canonicalizer import CanonicalChunk
+    from dag_kv.persistence.disk_cache import DiskKVCache
+
+    with tempfile.TemporaryDirectory() as ddir:
+        dc = DiskKVCache(cache_dir=ddir, namespace="lazy_unit", lazy_spill=True)
+        bm = BlockManager(
+            num_layers=2,
+            num_kv_heads=2,
+            head_dim=32,
+            max_num_blocks=6,
+            block_size=16,
+            device="cpu",
+            dtype=torch.float32,
+            quantization="k8v4",
+            enable_lru=True,
+            disk_store=dc,
+        )
+
+        def make_chunk(idx: int) -> CanonicalChunk:
+            length = 32  # 2 blocks
+            g = torch.Generator().manual_seed(100 + idx)
+            return CanonicalChunk(
+                chunk_id=f"chunk_{idx}",
+                token_ids=torch.arange(idx * 100, idx * 100 + length, dtype=torch.int64),
+                k_cache=torch.randn((2, 2, length, 32), generator=g, dtype=torch.float32),
+                v_cache=torch.randn((2, 2, length, 32), generator=g, dtype=torch.float32),
+                lse_local=torch.randn((4, length), generator=g, dtype=torch.float32),
+                canonical_positions=torch.arange(4, 4 + length, dtype=torch.long),
+                length=length,
+                metadata={"source": f"doc_{idx}"},
+                q_probe=torch.randn((4, length, 32), generator=g, dtype=torch.float32),
+                lse_layer1=torch.randn((4, length), generator=g, dtype=torch.float32),
+            )
+
+        chunks = [make_chunk(i) for i in range(4)]
+        for c in chunks[:3]:
+            bm.register_canonical_chunk(c)
+        assert dc.spill_writes == 0, "Lazy spill must not write before LRU eviction"
+        assert bm.evictions == 0
+
+        # 4th chunk overflows 6-block cap -> evicts coldest chunk_0 and lazily spills to disk
+        bm.register_canonical_chunk(chunks[3])
+        assert bm.evictions == 1
+        assert dc.spill_writes == 1
+        assert "chunk_0" not in bm.canonical_registry
+
+        # Reload spilled chunk_0 and verify lossless companion metadata
+        reloaded = dc.load_chunk("chunk_0", device="cpu", dtype=torch.float32)
+        assert reloaded is not None
+        assert dc.spill_loads == 1
+        assert torch.equal(reloaded.token_ids, chunks[0].token_ids)
+        assert torch.equal(reloaded.canonical_positions, chunks[0].canonical_positions)
+        assert reloaded.lse_layer1 is not None and torch.allclose(reloaded.lse_layer1, chunks[0].lse_layer1)
+        assert reloaded.q_probe is not None and torch.allclose(reloaded.q_probe, chunks[0].q_probe)
+        assert reloaded.metadata.get("source") == "doc_0"
+
+        # Protected reload must evict unprotected chunk_3 rather than protected chunk_1/chunk_2
+        bm.register_canonical_chunk(reloaded, protected_chunks={"chunk_1", "chunk_2"})
+        reloaded.release_full_kv(bm)
+        assert "chunk_0" in bm.canonical_registry
+        assert "chunk_1" in bm.canonical_registry
+        assert "chunk_2" in bm.canonical_registry
+        assert "chunk_3" not in bm.canonical_registry
+        assert "_prequantized" not in reloaded.metadata
+
+
+def test_assemble_prompt_dag_transparently_reloads_evicted_chunk():
+    """Gap 1: verifies DAGKVEngine.assemble_prompt_dag reloads an evicted chunk from lazy DiskKVCache."""
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    from dag_kv import AutoDAGKVEngine
+    from dag_kv.persistence.disk_cache import DiskKVCache
+
+    cfg = Qwen2Config(
+        vocab_size=128, hidden_size=32, intermediate_size=64,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256,
+    )
+    model = Qwen2ForCausalLM(cfg).eval()
+    fake_tok = SimpleNamespace(
+        eos_token_id=0, bos_token_id=0, pad_token_id=0,
+        encode=lambda s, add_special_tokens=False: [10 + (ord(ch) % 50) for ch in s][:32] or [1, 2, 3, 4],
+        decode=lambda ids, skip_special_tokens=True: "decoded",
+    )
+
+    with tempfile.TemporaryDirectory() as ddir:
+        dc = DiskKVCache(cache_dir=ddir, namespace="eng_lazy", lazy_spill=True)
+        # Sink (1 block) + 3 chunks (2 blocks each = 6) > cap 6 -> forces eviction of c0 before assembly
+        eng = AutoDAGKVEngine.from_model(
+            model,
+            fake_tok,
+            max_blocks=6,
+            block_size=16,
+            device="cpu",
+            dtype=torch.float32,
+            quantization="k8v4",
+            disk_store=dc,
+            enable_lru=True,
+        )
+        c0 = eng.prefill_canonical_chunk(list(range(10, 34)), metadata={"name": "c0"})  # 24 tok = 2 blks
+        c1 = eng.prefill_canonical_chunk(list(range(40, 64)), metadata={"name": "c1"})  # 24 tok = 2 blks
+        assert dc.spill_writes == 0
+        _c2 = eng.prefill_canonical_chunk(list(range(70, 94)), metadata={"name": "c2"})  # evicts c0!
+        assert dc.spill_writes >= 1
+        assert c0.chunk_id not in eng.block_manager.canonical_registry
+
+        # Assembling [c0, c1] must transparently reload c0 from disk while protecting c1
+        table, all_toks = eng.assemble_prompt_dag([c0, c1], seq_id="reload_test")
+        try:
+            assert dc.spill_loads >= 1
+            assert c0.chunk_id in eng.block_manager.canonical_registry
+            assert c1.chunk_id in eng.block_manager.canonical_registry
+            assert len(all_toks) == eng._num_sink + c0.length + c1.length
+        finally:
+            eng.block_manager.free_sequence(table)
+
+
+def test_conflict_aware_override_detection_and_zero_false_positives():
+    """Gap 2: detects contradictory superseding chunks and escalates them while keeping clean RAG at 0 overhead."""
+    from dag_kv.core.lse_probe import (
+        CONFLICT_PRUNE_PROTECT_THRESHOLD,
+        allocate_hybrid_query_guided_masks,
+        detect_conflicting_override_chunks,
+    )
+
+    torch.manual_seed(7)
+    # 1. Contradictory override scenario
+    rels = [torch.zeros(64) for _ in range(5)]
+    rels[1][:] = 0.75
+    rels[3][:] = 0.90
+    texts = {
+        1: "Service configuration sets listener port 5100 and max connections 40 for router alpha.",
+        3: "Hotfix memo: do not use port 5100 anymore. Move listener port for router alpha to 8443.",
+    }
+    conflicts = detect_conflicting_override_chunks(texts, rels)
+    assert conflicts == {1, 3}
+
+    alphas = [torch.rand(64) * 0.2 for _ in range(5)]
+    masks, scores = allocate_hybrid_query_guided_masks(
+        alphas, rels, top_k_percent=0.04, conflict_chunk_indices=conflicts, conflict_max_tokens=200
+    )
+    assert bool(masks[1].all()) and bool(masks[3].all())
+    assert float(scores[3].min().item()) >= CONFLICT_PRUNE_PROTECT_THRESHOLD
+    # Distractor chunks stay at minimal structural floor (no bloat)
+    assert int(masks[0].sum().item()) <= 3
+
+    # 1b. Noisy ASR morphological variant ("retried" vs "retry") also detected
+    asr_texts = {
+        1: "Default configuration sets retry budget to 2 before paging.",
+        3: "Field update: increase retried budget from 2 up to 5 retries.",
+    }
+    assert detect_conflicting_override_chunks(asr_texts, rels) == {1, 3}
+
+    # 2. Already-updated version (already carries target 8443) -> ZERO conflict escalation
+    updated_texts = {
+        1: "Service configuration sets listener port 8443 and max connections 40 for router alpha.",
+        3: "Hotfix memo: do not use port 5100 anymore. Move listener port for router alpha to 8443.",
+    }
+    assert detect_conflicting_override_chunks(updated_texts, rels) == set()
+
+    # 3. Clean non-conflicting multi-doc RAG scenario -> ZERO chunks escalated
+    clean_texts = {
+        1: "Module alpha implements binary tree insertion and computes height in O(log n).",
+        3: "Module beta implements hash table resizing with load factor threshold 0.75.",
+    }
+    clean_conflicts = detect_conflicting_override_chunks(clean_texts, rels)
+    assert clean_conflicts == set()
+
+    masks_base, _ = allocate_hybrid_query_guided_masks(alphas, rels, top_k_percent=0.04)
+    masks_clean, _ = allocate_hybrid_query_guided_masks(
+        alphas, rels, top_k_percent=0.04, conflict_chunk_indices=clean_conflicts
+    )
+    assert all(torch.equal(a, b) for a, b in zip(masks_base, masks_clean))
